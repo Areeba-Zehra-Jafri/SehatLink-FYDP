@@ -1,0 +1,520 @@
+﻿[
+    {
+        "facility_id":  "KHI-0064",
+        "facility_name":  "Abbasi Shaheed Hospital",
+        "latitude":  24.9204599,
+        "longitude":  67.0298288,
+        "location_source_url":  "https://www.openstreetmap.org/way/895818330"
+    },
+    {
+        "facility_id":  "OSM-node-4740020152",
+        "facility_name":  "Aiwan e Tijarat O Sanat Hospital",
+        "latitude":  24.965884,
+        "longitude":  67.0568476,
+        "location_source_url":  "https://www.openstreetmap.org/node/4740020152"
+    },
+    {
+        "facility_id":  "KHI-0019",
+        "facility_name":  "Akhtar Eye Hospital",
+        "latitude":  24.9225212,
+        "longitude":  67.0922155,
+        "location_source_url":  "https://www.openstreetmap.org/node/4496336860"
+    },
+    {
+        "facility_id":  "OSM-node-4737689208",
+        "facility_name":  "Al Mumtaz Hospital",
+        "latitude":  24.8826404,
+        "longitude":  67.1820404,
+        "location_source_url":  "https://www.openstreetmap.org/node/4737689208"
+    },
+    {
+        "facility_id":  "KHI-0021",
+        "facility_name":  "Ashfaq Memorial Hospital",
+        "latitude":  24.9088159,
+        "longitude":  67.0840837,
+        "location_source_url":  "https://www.openstreetmap.org/node/5128335472"
+    },
+    {
+        "facility_id":  "OSM-node-4737814936",
+        "facility_name":  "Aurangzeb Hospital",
+        "latitude":  24.8591711,
+        "longitude":  67.2079895,
+        "location_source_url":  "https://www.openstreetmap.org/node/4737814936"
+    },
+    {
+        "facility_id":  "KHI-0033",
+        "facility_name":  "Chiniot General Hospital",
+        "latitude":  24.842633,
+        "longitude":  67.1331502,
+        "location_source_url":  "https://www.openstreetmap.org/node/5259800626"
+    },
+    {
+        "facility_id":  "KHI-0059",
+        "facility_name":  "Creek General Hospital",
+        "latitude":  24.8151438,
+        "longitude":  67.1306834,
+        "location_source_url":  "https://www.openstreetmap.org/node/5581614723"
+    },
+    {
+        "facility_id":  "KHI-0047",
+        "facility_name":  "Dr. Ruth K.M. Pfau Civil Hospital Karachi",
+        "latitude":  24.8593498,
+        "longitude":  67.010318,
+        "location_source_url":  "https://www.openstreetmap.org/node/12252667172"
+    },
+    {
+        "facility_id":  "OSM-node-4769518748",
+        "facility_name":  "East Side Hospital - Korangi",
+        "latitude":  24.8379987,
+        "longitude":  67.1188283,
+        "location_source_url":  "https://www.openstreetmap.org/node/4769518748"
+    },
+    {
+        "facility_id":  "OSM-node-4737664783",
+        "facility_name":  "FOMG Hospital",
+        "latitude":  24.8851411,
+        "longitude":  67.1750989,
+        "location_source_url":  "https://www.openstreetmap.org/node/4737664783"
+    },
+    {
+        "facility_id":  "OSM-node-4767455692",
+        "facility_name":  "Government Saudabad Hospital",
+        "latitude":  24.9030267,
+        "longitude":  67.2112591,
+        "location_source_url":  "https://www.openstreetmap.org/node/4767455692"
+    },
+    {
+        "facility_id":  "KHI-0014",
+        "facility_name":  "HillPark General Hospital",
+        "latitude":  24.8740947,
+        "longitude":  67.0740445,
+        "location_source_url":  "https://www.openstreetmap.org/node/4773397451"
+    },
+    {
+        "facility_id":  "OSM-node-4758017032",
+        "facility_name":  "Kashif Iqbal Thalassemia Care Center",
+        "latitude":  24.9006702,
+        "longitude":  67.1059825,
+        "location_source_url":  "https://www.openstreetmap.org/node/4758017032"
+    },
+    {
+        "facility_id":  "KHI-0025",
+        "facility_name":  "Kharadar General Hospital",
+        "latitude":  24.8537397,
+        "longitude":  66.9953653,
+        "location_source_url":  "https://www.openstreetmap.org/node/12168246140"
+    },
+    {
+        "facility_id":  "OSM-node-4767455693",
+        "facility_name":  "Khokrapar No.2 Govt Hospital",
+        "latitude":  24.903444,
+        "longitude":  67.2113618,
+        "location_source_url":  "https://www.openstreetmap.org/node/4767455693"
+    },
+    {
+        "facility_id":  "KHI-0063",
+        "facility_name":  "Kiran Hospital",
+        "latitude":  24.9470857,
+        "longitude":  67.1449134,
+        "location_source_url":  "https://www.openstreetmap.org/node/12301503654"
+    },
+    {
+        "facility_id":  "KHI-0040",
+        "facility_name":  "Kutiyana Memon Hospital",
+        "latitude":  24.8519738,
+        "longitude":  66.9933917,
+        "location_source_url":  "https://www.openstreetmap.org/node/12168605280"
+    },
+    {
+        "facility_id":  "KHI-0046",
+        "facility_name":  "Lady Dufferin Hospital",
+        "latitude":  24.8584561,
+        "longitude":  67.0083618,
+        "location_source_url":  "https://www.openstreetmap.org/node/5132720049"
+    },
+    {
+        "facility_id":  "KHI-0075",
+        "facility_name":  "Liaquat National Hospital",
+        "latitude":  24.8922795,
+        "longitude":  67.0682447,
+        "location_source_url":  "https://www.openstreetmap.org/relation/17336275"
+    },
+    {
+        "facility_id":  "KHI-0076",
+        "facility_name":  "Medicare Cardiac \u0026 General Hospital",
+        "latitude":  24.8809599,
+        "longitude":  67.0635735,
+        "location_source_url":  "https://www.openstreetmap.org/node/4734370156"
+    },
+    {
+        "facility_id":  "OSM-node-4739587133",
+        "facility_name":  "MediComplex Hospital",
+        "latitude":  24.9416803,
+        "longitude":  67.0492284,
+        "location_source_url":  "https://www.openstreetmap.org/node/4739587133"
+    },
+    {
+        "facility_id":  "KHI-0006",
+        "facility_name":  "Memon Medical Institute Hospital",
+        "latitude":  24.9456805,
+        "longitude":  67.1464197,
+        "location_source_url":  "https://www.openstreetmap.org/node/12301337784"
+    },
+    {
+        "facility_id":  "OSM-node-4738010732",
+        "facility_name":  "Midway Hospital",
+        "latitude":  24.9204202,
+        "longitude":  67.0310582,
+        "location_source_url":  "https://www.openstreetmap.org/node/4738010732"
+    },
+    {
+        "facility_id":  "OSM-node-4764575642",
+        "facility_name":  "Model Colony Town Hospital",
+        "latitude":  24.9027827,
+        "longitude":  67.1887172,
+        "location_source_url":  "https://www.openstreetmap.org/node/4764575642"
+    },
+    {
+        "facility_id":  "OSM-node-4740117260",
+        "facility_name":  "Mumtaz Hospital",
+        "latitude":  24.9495187,
+        "longitude":  67.0529808,
+        "location_source_url":  "https://www.openstreetmap.org/node/4740117260"
+    },
+    {
+        "facility_id":  "OSM-node-4739775279",
+        "facility_name":  "Munawar Hospital",
+        "latitude":  24.9318047,
+        "longitude":  67.0517254,
+        "location_source_url":  "https://www.openstreetmap.org/node/4739775279"
+    },
+    {
+        "facility_id":  "KHI-0027",
+        "facility_name":  "National Institute of Child Health (NICH)",
+        "latitude":  24.8535094,
+        "longitude":  67.0422892,
+        "location_source_url":  "https://www.openstreetmap.org/node/5133026907"
+    },
+    {
+        "facility_id":  "OSM-node-4611200091",
+        "facility_name":  "NIBD Hospital",
+        "latitude":  24.8976232,
+        "longitude":  67.0783887,
+        "location_source_url":  "https://www.openstreetmap.org/node/4611200091"
+    },
+    {
+        "facility_id":  "OSM-node-4767455641",
+        "facility_name":  "Pakistan Health Care Trust Hospital",
+        "latitude":  24.9024554,
+        "longitude":  67.1976322,
+        "location_source_url":  "https://www.openstreetmap.org/node/4767455641"
+    },
+    {
+        "facility_id":  "KHI-0034",
+        "facility_name":  "Park Lane Hospital",
+        "latitude":  24.8167004,
+        "longitude":  67.0314159,
+        "location_source_url":  "https://www.openstreetmap.org/node/4724110185"
+    },
+    {
+        "facility_id":  "KHI-0050",
+        "facility_name":  "Patel Hospital",
+        "latitude":  24.9349861,
+        "longitude":  67.0972332,
+        "location_source_url":  "https://www.openstreetmap.org/node/5133026917"
+    },
+    {
+        "facility_id":  "OSM-node-4739600300",
+        "facility_name":  "Remedial Center - Hospital \u0026 Nursing Home",
+        "latitude":  24.9457973,
+        "longitude":  67.0496945,
+        "location_source_url":  "https://www.openstreetmap.org/node/4739600300"
+    },
+    {
+        "facility_id":  "OSM-node-4734023597",
+        "facility_name":  "Safi Hospital",
+        "latitude":  24.9314545,
+        "longitude":  67.0383043,
+        "location_source_url":  "https://www.openstreetmap.org/node/4734023597"
+    },
+    {
+        "facility_id":  "OSM-node-4740020151",
+        "facility_name":  "Shed Homes Complex \u0026 Hospital",
+        "latitude":  24.9657302,
+        "longitude":  67.0585065,
+        "location_source_url":  "https://www.openstreetmap.org/node/4740020151"
+    },
+    {
+        "facility_id":  "OSM-node-4767455654",
+        "facility_name":  "Sindh Heart Hospital",
+        "latitude":  24.9013601,
+        "longitude":  67.2010517,
+        "location_source_url":  "https://www.openstreetmap.org/node/4767455654"
+    },
+    {
+        "facility_id":  "KHI-0023",
+        "facility_name":  "South City Hospital",
+        "latitude":  24.814304,
+        "longitude":  67.0225082,
+        "location_source_url":  "https://www.openstreetmap.org/node/5128455359"
+    },
+    {
+        "facility_id":  "KHI-0013",
+        "facility_name":  "Tabba Heart Institute",
+        "latitude":  24.9186802,
+        "longitude":  67.0633874,
+        "location_source_url":  "https://www.openstreetmap.org/node/12132096118"
+    },
+    {
+        "facility_id":  "KHI-0057",
+        "facility_name":  "Tabba Kidney Institute",
+        "latitude":  24.9231895,
+        "longitude":  67.0658578,
+        "location_source_url":  "https://www.openstreetmap.org/node/5145241858"
+    },
+    {
+        "facility_id":  "OSM-node-4734023561",
+        "facility_name":  "Usmania Hospital",
+        "latitude":  24.8868015,
+        "longitude":  67.0533003,
+        "location_source_url":  "https://www.openstreetmap.org/node/4734023561"
+    },
+    {
+        "facility_id":  "KHI-0084",
+        "facility_name":  "Abdul Rehman General Hospital",
+        "latitude":  24.9334116,
+        "longitude":  67.0164182,
+        "location_source_url":  "https://www.openstreetmap.org/node/5133026919"
+    },
+    {
+        "facility_id":  "KHI-0085",
+        "facility_name":  "Abdullah Abad Hospital",
+        "latitude":  25.0335222,
+        "longitude":  67.0607859,
+        "location_source_url":  "https://www.openstreetmap.org/node/5329124584"
+    },
+    {
+        "facility_id":  "KHI-0086",
+        "facility_name":  "Abdullah Haroon Hospital",
+        "latitude":  24.8847168,
+        "longitude":  67.1260804,
+        "location_source_url":  "https://www.openstreetmap.org/node/5188687719"
+    },
+    {
+        "facility_id":  "KHI-0104",
+        "facility_name":  "Al-Khidmat Hospital and Maternity Home",
+        "latitude":  24.9051826,
+        "longitude":  67.0316631,
+        "location_source_url":  "https://www.openstreetmap.org/node/5127967766"
+    },
+    {
+        "facility_id":  "KHI-0107",
+        "facility_name":  "Al-Mujeeb Hospital",
+        "latitude":  25.0239302,
+        "longitude":  67.0651327,
+        "location_source_url":  "https://www.openstreetmap.org/node/5329382230"
+    },
+    {
+        "facility_id":  "KHI-0100",
+        "facility_name":  "Al-Mustafa Care Hospital",
+        "latitude":  24.8448563,
+        "longitude":  67.0728175,
+        "location_source_url":  "https://www.openstreetmap.org/node/7229396482"
+    },
+    {
+        "facility_id":  "KHI-0108",
+        "facility_name":  "Al-Shifa Hospital \u0026 Maternity Home",
+        "latitude":  24.8763229,
+        "longitude":  67.1807897,
+        "location_source_url":  "https://www.openstreetmap.org/node/5287119639"
+    },
+    {
+        "facility_id":  "KHI-0092",
+        "facility_name":  "Al Nas Hospital",
+        "latitude":  24.8764061,
+        "longitude":  67.1627406,
+        "location_source_url":  "https://www.openstreetmap.org/node/5130354341"
+    },
+    {
+        "facility_id":  "KHI-0093",
+        "facility_name":  "Al Noor Eye Hospital",
+        "latitude":  24.8375709,
+        "longitude":  67.0675494,
+        "location_source_url":  "https://www.openstreetmap.org/node/5130374118"
+    },
+    {
+        "facility_id":  "KHI-0094",
+        "facility_name":  "Al Razi Hospital",
+        "latitude":  24.8409832,
+        "longitude":  67.1873521,
+        "location_source_url":  "https://www.openstreetmap.org/node/5133370625"
+    },
+    {
+        "facility_id":  "KHI-0095",
+        "facility_name":  "Al Rehman Hospital",
+        "latitude":  24.9388891,
+        "longitude":  67.1493164,
+        "location_source_url":  "https://www.openstreetmap.org/node/3947043735"
+    },
+    {
+        "facility_id":  "KHI-0096",
+        "facility_name":  "Al Rehmat Hospital",
+        "latitude":  24.9142766,
+        "longitude":  66.9577417,
+        "location_source_url":  "https://www.openstreetmap.org/node/12287798427"
+    },
+    {
+        "facility_id":  "KHI-0113",
+        "facility_name":  "Amjad Hospital",
+        "latitude":  24.9111156,
+        "longitude":  67.1052954,
+        "location_source_url":  "https://www.openstreetmap.org/node/5115427051"
+    },
+    {
+        "facility_id":  "KHI-0114",
+        "facility_name":  "Ammi Jan Hospital",
+        "latitude":  24.9575713,
+        "longitude":  66.9958875,
+        "location_source_url":  "https://www.openstreetmap.org/node/12222516619"
+    },
+    {
+        "facility_id":  "KHI-0117",
+        "facility_name":  "Anjuman-e-Ehbab Dar-ul-Shifa Hospital",
+        "latitude":  24.9378212,
+        "longitude":  67.0491073,
+        "location_source_url":  "https://www.openstreetmap.org/node/5174094341"
+    },
+    {
+        "facility_id":  "KHI-0121",
+        "facility_name":  "Aqeela Latif Memorial Hospital",
+        "latitude":  25.0012,
+        "longitude":  67.063981,
+        "location_source_url":  "https://www.openstreetmap.org/node/5071297221"
+    },
+    {
+        "facility_id":  "KHI-0122",
+        "facility_name":  "Arif Shah Hospital",
+        "latitude":  24.9244502,
+        "longitude":  67.0717512,
+        "location_source_url":  "https://www.openstreetmap.org/node/12154002032"
+    },
+    {
+        "facility_id":  "KHI-0126",
+        "facility_name":  "Bahria Hospital",
+        "latitude":  25.0155865,
+        "longitude":  67.3110444,
+        "location_source_url":  "https://www.openstreetmap.org/node/6339320886"
+    },
+    {
+        "facility_id":  "KHI-0130",
+        "facility_name":  "Balqis Cancer Hospital",
+        "latitude":  24.9283662,
+        "longitude":  67.0636422,
+        "location_source_url":  "https://www.openstreetmap.org/node/5112691243"
+    },
+    {
+        "facility_id":  "KHI-0131",
+        "facility_name":  "Banaras National Hospital",
+        "latitude":  24.9430161,
+        "longitude":  67.0084993,
+        "location_source_url":  "https://www.openstreetmap.org/node/5088685994"
+    },
+    {
+        "facility_id":  "KHI-0133",
+        "facility_name":  "Baqai Hospital – Gadap",
+        "latitude":  24.9879388,
+        "longitude":  67.2133669,
+        "location_source_url":  "https://www.openstreetmap.org/node/5133037189"
+    },
+    {
+        "facility_id":  "KHI-0134",
+        "facility_name":  "Baqai University Hospital",
+        "latitude":  24.9160963,
+        "longitude":  67.0308507,
+        "location_source_url":  "https://www.openstreetmap.org/node/5117205313"
+    },
+    {
+        "facility_id":  "KHI-0137",
+        "facility_name":  "Batool General Hospital",
+        "latitude":  24.9336331,
+        "longitude":  67.1396225,
+        "location_source_url":  "https://www.openstreetmap.org/node/4773122772"
+    },
+    {
+        "facility_id":  "KHI-0139",
+        "facility_name":  "Begum Haji Yousuf Hospital",
+        "latitude":  24.8321465,
+        "longitude":  67.0409233,
+        "location_source_url":  "https://www.openstreetmap.org/node/12161817397"
+    },
+    {
+        "facility_id":  "KHI-0140",
+        "facility_name":  "Bilal Welfare Hospital",
+        "latitude":  24.8667544,
+        "longitude":  66.9367266,
+        "location_source_url":  "https://www.openstreetmap.org/node/5091556132"
+    },
+    {
+        "facility_id":  "KHI-0141",
+        "facility_name":  "Bilqees Memorial Hospital",
+        "latitude":  24.819112,
+        "longitude":  67.1071389,
+        "location_source_url":  "https://www.openstreetmap.org/node/4769800425"
+    },
+    {
+        "facility_id":  "KHI-0142",
+        "facility_name":  "Bismillah Bhukhari Hospital",
+        "latitude":  24.8485,
+        "longitude":  67.0777758,
+        "location_source_url":  "https://www.openstreetmap.org/node/7241491369"
+    },
+    {
+        "facility_id":  "KHI-0144",
+        "facility_name":  "Cantonment General Hospital",
+        "latitude":  24.8610265,
+        "longitude":  67.0408938,
+        "location_source_url":  "https://www.openstreetmap.org/way/723893980"
+    },
+    {
+        "facility_id":  "KHI-0145",
+        "facility_name":  "Central Hospital Usmanabad",
+        "latitude":  24.8744311,
+        "longitude":  67.0153648,
+        "location_source_url":  "https://www.openstreetmap.org/node/12141723961"
+    },
+    {
+        "facility_id":  "KHI-0146",
+        "facility_name":  "Child Care Hospital",
+        "latitude":  24.822029,
+        "longitude":  67.1321899,
+        "location_source_url":  "https://www.openstreetmap.org/node/12144315074"
+    },
+    {
+        "facility_id":  "KHI-0148",
+        "facility_name":  "City Hospital",
+        "latitude":  24.9656974,
+        "longitude":  67.1723123,
+        "location_source_url":  "https://www.openstreetmap.org/node/5127942425"
+    },
+    {
+        "facility_id":  "KHI-0149",
+        "facility_name":  "Clifton City Hospital",
+        "latitude":  24.83048,
+        "longitude":  67.0413377,
+        "location_source_url":  "https://www.openstreetmap.org/node/4798720931"
+    },
+    {
+        "facility_id":  "KHI-0150",
+        "facility_name":  "Clifton Hospital",
+        "latitude":  24.8211201,
+        "longitude":  67.0314052,
+        "location_source_url":  "https://www.openstreetmap.org/node/4785947196"
+    },
+    {
+        "facility_id":  "KHI-0152",
+        "facility_name":  "CMH Malir",
+        "latitude":  24.9494808,
+        "longitude":  67.214321,
+        "location_source_url":  "https://www.openstreetmap.org/node/4344000389"
+    }
+]
