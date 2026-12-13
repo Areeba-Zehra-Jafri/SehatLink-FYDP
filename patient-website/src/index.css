@@ -9,3 +9,4 @@
 
 .location-badge{align-self:flex-start;margin:-7px 0 10px;background:#f7f4e9;color:#897a50}
 
+.current-location-link{display:inline-flex;align-items:center;gap:6px;margin-top:10px;font-size:11px;color:#26776e}.doctor-filter-row{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:8px}.doctor-filter-row label{display:grid;gap:6px;font-size:10px;font-weight:700;color:#5e7975}.doctor-filter-row select,.doctor-filter-row input{width:100%;height:36px;padding:0 9px;border:1px solid #dce7e4;border-radius:6px;background:white;color:#54706c;font-size:10px;outline-color:#42a195}.doctor-filter-row input::placeholder{color:#9aadaa}.fee-filter-note{font-size:10px;margin:0 0 18px}@media(max-width:760px){.doctor-filter-row{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}}
