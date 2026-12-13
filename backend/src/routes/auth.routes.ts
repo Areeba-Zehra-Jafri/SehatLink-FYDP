@@ -164,26 +164,28 @@ router.post("/login", async (req, res) => {
           u.full_name,
           u.email,
           u.password_hash,
+          u.is_active,
           r.role_name
        FROM sehatlink.app_user u
        JOIN sehatlink.role r
          ON u.role_id = r.role_id
        WHERE LOWER(u.email) = $1
-         AND u.is_active = true
          AND u.is_mock = true`,
       [email]
     );
 
     const user = result.rows[0];
 
-    if (
-      result.rows.length !== 1 ||
-      !(await bcrypt.compare(password, user.password_hash))
-    ) {
+    if (result.rows.length !== 1 || !(await bcrypt.compare(password, user.password_hash))) {
       res.status(401).json({
         success: false,
         message: "Invalid email or password"
       });
+      return;
+    }
+
+    if (!user.is_active) {
+      res.status(403).json({ success: false, message: "Account is inactive. Contact your hospital administrator." });
       return;
     }
 
