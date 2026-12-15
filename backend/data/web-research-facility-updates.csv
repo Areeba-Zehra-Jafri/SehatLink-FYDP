@@ -1,0 +1,11 @@
+facility_id,facility_name,field,value,source_url,source_type,notes
+KHI-0082,7th Day Adventist Hospital,phone,"+92 21 32236752",https://7kah.org/contact,official,Hospital helpline
+KHI-0082,7th Day Adventist Hospital,email,info@7kah.org,https://7kah.org/contact,official,Hospital contact email
+KHI-0082,7th Day Adventist Hospital,address,"91 Depot Lines, M.A. Jinnah Road, Karachi 74400",https://7kah.org/contact,official,Hospital contact page
+KHI-0082,7th Day Adventist Hospital,published_emergency,"Emergency service listed; confirm hours directly with hospital",https://7kah.org/contact,official,Page lists Emergency among services; not described as 24/7
+KHI-0064,Abbasi Shaheed Hospital,phone,+92 21 99260400,https://commissionerkarachi.gos.pk/index.php/health,government,Commissioner Office Karachi health directory
+KHI-0064,Abbasi Shaheed Hospital,address,"Block 3, Nazimabad, Karachi",https://commissionerkarachi.gos.pk/index.php/health,government,Commissioner Office Karachi health directory
+KHI-0064,Abbasi Shaheed Hospital,published_emergency,"24/7 emergency care listed",https://shirkatgah.org/wp-content/uploads/2024/02/Referral-Directory-SINDH_GAC.pdf,third-party-directory,Referral directory reports 24/7 operation and emergency aid; verify before marking official
+KHI-0087,Abdus Samad Memorial Hospital,phone,+92 21 34913323,https://aas.org.pk/contact/,official,Hospital contact page; page has an apparent extra trailing digit in one rendered phone instance, normalized to the listed 11-digit Karachi number
+KHI-0087,Abdus Samad Memorial Hospital,email,info@aas.org.pk,https://aas.org.pk/contact/,official,Hospital contact page
+KHI-0087,Abdus Samad Memorial Hospital,address,"Plot JV-1-S 2/A, Liaquatabad No. 4, S.M. Taufeeq Road, Karachi",https://aas.org.pk/contact/,official,Hospital contact page

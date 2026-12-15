@@ -1,0 +1,458 @@
+openapi: 3.1.0
+info:
+  title: SehatLink patient and hospital API
+  version: 1.0.0
+  description: Shared Express API contract. Discovery remains public. Apply the reviewed database migration before using patient account endpoints.
+servers:
+  - url: http://localhost:5000/api
+security: []
+paths:
+  /auth/register:
+    post:
+      summary: Create a patient account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RegisterRequest'}
+      responses:
+        '201': {description: Account and patient created; code is emailed when SMTP is configured, otherwise a development code may be returned}
+        '202': {description: Account created but email delivery failed; use the resend endpoint}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '409': {description: Duplicate email or mobile number}
+        '503': {description: Production email delivery is not configured}
+  /auth/verify-email/request:
+    post:
+      summary: Resend the registration verification code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties: {email: {type: string, format: email}}
+      responses:
+        '200': {description: Enumeration-safe response; resends are limited to once per 60 seconds}
+        '429': {description: IP rate limit exceeded}
+  /auth/verify-email:
+    post:
+      summary: Verify email and start a session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, code]
+              properties:
+                email: {type: string, format: email}
+                code: {type: string, pattern: '^\\d{6}$'}
+      responses:
+        '200': {description: Verified; web receives cookies and mobile receives tokens. Code expires after five minutes and is limited to 10 attempts.}
+        '400': {$ref: '#/components/responses/BadRequest'}
+  /auth/login:
+    post:
+      summary: Sign in with email and password
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: {type: string, format: email}
+                password: {type: string, maxLength: 72}
+      responses:
+        '200': {description: Authenticated session}
+        '401': {description: Invalid credentials}
+        '403': {description: Email verification required}
+  /auth/google:
+    post:
+      summary: Verify a Google identity token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id_token, nonce]
+              properties:
+                id_token: {type: string}
+                nonce: {type: string}
+                accept_terms: {type: boolean}
+                phone: {type: string, description: Required to create a new account}
+      responses:
+        '200': {description: Existing linked identity signed in, or first-time identity returned with requires_onboarding and verified profile data}
+        '400': {description: Invalid phone number during onboarding}
+        '409': {description: Email already belongs to an account; sign in and link explicitly}
+        '503': {description: Google or production account creation is not configured}
+  /auth/google/link:
+    post:
+      summary: Link Google after account reauthentication
+      security: [{webSession: [], csrfHeader: []}, {mobileBearer: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id_token, nonce, current_password]
+              properties:
+                id_token: {type: string}
+                nonce: {type: string}
+                current_password: {type: string}
+      responses:
+        '200': {description: Google identity linked}
+        '401': {description: Reauthentication or Google token failed}
+        '409': {description: Verified emails differ or identity is already linked}
+  /auth/refresh:
+    post:
+      summary: Rotate refresh session
+      security: [{webRefreshCookie: [], csrfHeader: []}, {mobileBearer: []}]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                refresh_token: {type: string, description: Required for mobile clients}
+      responses:
+        '200': {description: Rotated session}
+        '401': {description: Refresh session expired or revoked}
+  /auth/logout:
+    post:
+      summary: Revoke current session and Vault session
+      security: [{webSession: [], csrfHeader: []}, {mobileBearer: []}]
+      responses:
+        '200': {description: Session revoked}
+        '401': {description: Authentication required}
+  /auth/me:
+    get:
+      summary: Read current account and patient state
+      security: [{webSession: []}, {mobileBearer: []}]
+      responses:
+        '200': {description: Current account}
+        '401': {description: Authentication required}
+  /auth/forgot-password:
+    post:
+      summary: Request a password reset code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties: {email: {type: string, format: email}}
+      responses:
+        '200': {description: Enumeration-safe response; SMTP sends the code by email and synthetic development mode may include a test code}
+        '503': {description: Production mail delivery is not configured}
+  /auth/reset-password:
+    post:
+      summary: Reset password with a short-lived email code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, code, password]
+              properties:
+                email: {type: string, format: email}
+                code: {type: string, pattern: '^\\d{6}$'}
+                password: {type: string, minLength: 12, maxLength: 72}
+      responses:
+        '200': {description: Password changed; sessions revoked}
+        '400': {$ref: '#/components/responses/BadRequest'}
+  /patients/me:
+    get:
+      summary: Read patient profile
+      security: [{webSession: []}, {mobileBearer: []}]
+      responses:
+        '200': {description: Patient profile}
+        '401': {description: Authentication required}
+    patch:
+      summary: Update permitted profile fields
+      security: [{webSession: [], csrfHeader: []}, {mobileBearer: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                full_name: {type: string, minLength: 2, maxLength: 100}
+                phone: {type: string, description: Pakistani mobile; stored in E.164}
+                city: {type: string, maxLength: 100}
+                district: {type: string, maxLength: 100}
+                area: {type: string, maxLength: 100}
+      responses:
+        '200': {description: Profile updated}
+        '400': {$ref: '#/components/responses/BadRequest'}
+  /vault/status:
+    get:
+      summary: Read Vault activation state
+      security: [{webSession: []}, {mobileBearer: []}]
+      responses:
+        '200': {description: Activation and identity review state}
+        '401': {description: Authentication required}
+  /vault/activate:
+    post:
+      summary: Activate optional Medical Vault
+      security: [{webSession: [], csrfHeader: []}, {mobileBearer: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cnic, pin, confirm_pin]
+              properties:
+                cnic: {type: string, pattern: '^(\\d{5}-\\d{7}-\\d|\\d{13})$'}
+                pin: {type: string, pattern: '^\\d{6}$'}
+                confirm_pin: {type: string, pattern: '^\\d{6}$'}
+      responses:
+        '201': {description: Vault created in pending supervised-review state}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '409': {description: Vault or identity already exists}
+        '503': {description: Identity encryption keys or migration missing}
+  /vault/unlock:
+    post:
+      summary: Unlock Vault on this client session
+      security: [{webSession: [], csrfHeader: []}, {mobileBearer: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pin]
+              properties:
+                pin: {type: string, pattern: '^\\d{6}$'}
+                device_label: {type: string, maxLength: 120}
+      responses:
+        '200': {description: Short-lived Vault session}
+        '401': {description: Incorrect PIN}
+        '423': {description: Vault unavailable or locked}
+        '429': {description: PIN attempts temporarily locked}
+  /vault/lock:
+    post:
+      summary: Revoke current Vault session
+      security: [{webSession: [], csrfHeader: []}, {mobileBearer: []}]
+      responses:
+        '200': {description: Vault locked; main account remains signed in}
+  /vault/change-pin:
+    post:
+      summary: Change PIN after Vault unlock and password reauthentication
+      security: [{webSession: [], webVaultCookie: [], csrfHeader: []}, {mobileBearer: [], mobileVaultHeader: []}]
+      responses:
+        '200': {description: PIN changed and Vault sessions revoked}
+        '401': {description: Account password is incorrect}
+        '423': {description: Vault is locked}
+  /vault/reset-pin/request:
+    post:
+      summary: Start PIN recovery using verified account email
+      security: [{webSession: [], csrfHeader: []}, {mobileBearer: []}]
+      responses:
+        '200': {description: Recovery code created; synthetic development only}
+        '403': {description: Account email is not verified}
+        '503': {description: Email delivery is not configured}
+  /vault/reset-pin:
+    post:
+      summary: Reset PIN with current password and email code
+      security: [{webSession: [], csrfHeader: []}, {mobileBearer: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, current_password, new_pin, confirm_pin]
+              properties:
+                code: {type: string, pattern: '^\\d{6}$'}
+                current_password: {type: string}
+                new_pin: {type: string, pattern: '^\\d{6}$'}
+                confirm_pin: {type: string, pattern: '^\\d{6}$'}
+      responses:
+        '200': {description: PIN reset; all Vault sessions revoked}
+        '401': {description: Reauthentication failed}
+        '400': {description: Recovery code invalid or expired}
+  /vault/records:
+    get:
+      summary: List own medical record metadata
+      security: [{webSession: [], webVaultCookie: []}, {mobileBearer: [], mobileVaultHeader: []}]
+      responses:
+        '200': {description: Own record metadata}
+        '423': {description: Vault locked}
+  /records:
+    post:
+      summary: Create own patient-upload record metadata
+      security: [{webSession: [], webVaultCookie: [], csrfHeader: []}, {mobileBearer: [], mobileVaultHeader: []}]
+      responses:
+        '201': {description: Record metadata created}
+        '423': {description: Vault locked}
+  /records/{id}/file:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+    post:
+      summary: Upload a PDF, JPEG or PNG document (maximum 10 MiB)
+      security: [{webSession: [], webVaultCookie: [], csrfHeader: []}, {mobileBearer: [], mobileVaultHeader: []}]
+      requestBody:
+        required: true
+        content:
+          application/pdf: {schema: {type: string, format: binary}}
+          image/jpeg: {schema: {type: string, format: binary}}
+          image/png: {schema: {type: string, format: binary}}
+      responses:
+        '201': {description: Private blob uploaded and metadata updated}
+        '400': {description: Invalid type, signature or size}
+        '503': {description: Private Azure Blob storage is not configured}
+    get:
+      summary: Retrieve own document through backend authorization
+      security: [{webSession: [], webVaultCookie: []}, {mobileBearer: [], mobileVaultHeader: []}]
+      responses:
+        '200': {description: Authorized file stream}
+        '404': {description: Document is unavailable}
+        '423': {description: Vault locked}
+  /hospital/patients/link:
+    post:
+      summary: Link a supervised patient identity to this facility MRN
+      security: [{webSession: [], csrfHeader: []}, {mobileBearer: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cnic, local_mrn]
+              properties:
+                cnic: {type: string}
+                local_mrn: {type: string, maxLength: 100}
+      responses:
+        '201': {description: Facility-scoped link created; CNIC is not returned}
+        '404': {description: No supervised identity match}
+        '409': {description: Patient or MRN already linked}
+        '429': {description: Link attempts rate limited}
+  /hospital/access-requests:
+    get:
+      summary: List this facility's access requests
+      security: [{webSession: []}, {mobileBearer: []}]
+      responses:
+        '200': {description: Facility-scoped requests}
+    post:
+      summary: Request selected categories for a linked patient
+      security: [{webSession: [], csrfHeader: []}, {mobileBearer: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [local_mrn, purpose, requested_scope, duration_days]
+              properties:
+                local_mrn: {type: string}
+                purpose: {type: string, minLength: 3, maxLength: 500}
+                requested_scope: {type: array, minItems: 1, maxItems: 5, items: {type: string}}
+                duration_days: {type: integer, minimum: 1, maximum: 90}
+      responses:
+        '201': {description: Pending request; no record access granted}
+        '404': {description: Verified facility link not found}
+        '409': {description: Duplicate pending request}
+  /access-requests:
+    get:
+      summary: List own requests (Vault unlock required)
+      security: [{webSession: [], webVaultCookie: []}, {mobileBearer: [], mobileVaultHeader: []}]
+      responses:
+        '200': {description: Own requests}
+        '423': {description: Vault locked}
+  /access-requests/{id}/grant:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+    post:
+      summary: Grant a request for selected records only
+      security: [{webSession: [], webVaultCookie: [], csrfHeader: []}, {mobileBearer: [], mobileVaultHeader: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [record_ids]
+              properties: {record_ids: {type: array, minItems: 1, items: {type: integer}}}
+      responses:
+        '201': {description: Consent created for the selected records}
+        '403': {description: A record is not owned or outside requested scope}
+        '423': {description: Vault locked}
+  /access-requests/{id}/decline:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+    post:
+      summary: Decline an own pending request
+      security: [{webSession: [], csrfHeader: []}, {mobileBearer: []}]
+      responses:
+        '200': {description: Request declined}
+  /consents:
+    get:
+      summary: List own permission summaries; no Vault PIN required
+      security: [{webSession: []}, {mobileBearer: []}]
+      responses:
+        '200': {description: Permission summaries}
+  /consents/{id}/revoke:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: integer}}
+    patch:
+      summary: Revoke own active permission
+      security: [{webSession: [], csrfHeader: []}, {mobileBearer: []}]
+      responses:
+        '200': {description: Revoked; next hospital read is denied}
+        '404': {description: Active permission not found}
+components:
+  securitySchemes:
+    webSession:
+      type: apiKey
+      in: cookie
+      name: sehatlink_access
+    webRefreshCookie:
+      type: apiKey
+      in: cookie
+      name: sehatlink_refresh
+    webVaultCookie:
+      type: apiKey
+      in: cookie
+      name: sehatlink_vault
+    mobileBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    mobileVaultHeader:
+      type: apiKey
+      in: header
+      name: X-Vault-Session
+    csrfHeader:
+      type: apiKey
+      in: header
+      name: x-csrf-token
+  schemas:
+    RegisterRequest:
+      type: object
+      additionalProperties: false
+      required: [full_name, email, phone, password, confirm_password, accept_terms]
+      properties:
+        full_name: {type: string, minLength: 2, maxLength: 100}
+        email: {type: string, format: email, maxLength: 254}
+        phone: {type: string, description: Pakistani mobile number}
+        password: {type: string, minLength: 12, maxLength: 72}
+        confirm_password: {type: string}
+        accept_terms: {const: true}
+  responses:
+    BadRequest:
+      description: Invalid request data
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              success: {type: boolean, const: false}
+              message: {type: string}

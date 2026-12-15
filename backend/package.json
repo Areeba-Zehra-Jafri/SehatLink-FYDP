@@ -4,7 +4,9 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "tsx --test tests/identity-crypto.test.ts tests/blob-storage.test.ts tests/email-delivery.test.ts",
+    "check:blob-storage": "npm run build && node scripts/check-blob-storage.mjs",
+    "smoke:api": "node scripts/smoke-api.mjs",
     "dev": "tsx watch src/server.ts",
     "provision:hospital-admin": "tsx scripts/provision-hospital-admin.ts",
     "build": "tsc",
@@ -22,6 +24,7 @@
     "express": "^5.3.0",
     "helmet": "^8.3.0",
     "jsonwebtoken": "^9.0.3",
+    "nodemailer": "^10.6.7",
     "pg": "^8.23.1",
     "zod": "^4.6.7"
   },
@@ -30,6 +33,7 @@
     "@types/express": "^5.0.6",
     "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^26.6.11",
+    "@types/nodemailer": "^8.0.2",
     "@types/pg": "^8.23.1",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
