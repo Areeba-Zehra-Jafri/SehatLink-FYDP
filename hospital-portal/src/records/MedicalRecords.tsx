@@ -53,7 +53,7 @@ export default function MedicalRecords({ canUpload, canDownload }: { canUpload: 
   const [recordDate, setRecordDate] = useState("");
   const [description, setDescription] = useState("");
   const [file, setFile] = useState<File | null>(null);
-  const [requestPatient, setRequestPatient] = useState("");
+  const [shareId, setShareId] = useState("");
   const [purpose, setPurpose] = useState("");
   const [scope, setScope] = useState<RecordCategory[]>(["Lab Report"]);
   const [duration, setDuration] = useState(30);
@@ -80,14 +80,36 @@ export default function MedicalRecords({ canUpload, canDownload }: { canUpload: 
 
   useEffect(() => { void loadBase(); }, [loadBase]);
   useEffect(() => {
+    if (tab !== "records") return;
+    const refresh = () => { if (document.visibilityState === "visible") void listMedicalRecords(filters).then(setRecords).catch(() => undefined); };
+    const timer = window.setInterval(refresh, 5000);
+    const onFocus = () => refresh();
+    window.addEventListener("focus", onFocus);
+    return () => { window.clearInterval(timer); window.removeEventListener("focus", onFocus); };
+  }, [tab, filters]);
+  useEffect(() => {
     if (tab !== "requests") return;
-    setRequestsLoading(true);
-    listHospitalAccessRequests().then(setRequests).catch(e => setError(errorText(e))).finally(() => setRequestsLoading(false));
+    const refresh = (showLoading = false) => {
+      if (showLoading) setRequestsLoading(true);
+      listHospitalAccessRequests().then(setRequests).catch(e => setError(errorText(e))).finally(() => { if (showLoading) setRequestsLoading(false); });
+    };
+    refresh(true);
+    const timer = window.setInterval(() => { if (document.visibilityState === "visible") refresh(); }, 5000);
+    const onFocus = () => refresh();
+    window.addEventListener("focus", onFocus);
+    return () => { window.clearInterval(timer); window.removeEventListener("focus", onFocus); };
   }, [tab]);
   useEffect(() => {
     if (tab !== "consents") return;
-    setConsentsLoading(true);
-    listPatientConsentStatuses().then(setConsents).catch(e => setError(errorText(e))).finally(() => setConsentsLoading(false));
+    const refresh = (showLoading = false) => {
+      if (showLoading) setConsentsLoading(true);
+      listPatientConsentStatuses().then(setConsents).catch(e => setError(errorText(e))).finally(() => { if (showLoading) setConsentsLoading(false); });
+    };
+    refresh(true);
+    const timer = window.setInterval(() => { if (document.visibilityState === "visible") refresh(); }, 5000);
+    const onFocus = () => refresh();
+    window.addEventListener("focus", onFocus);
+    return () => { window.clearInterval(timer); window.removeEventListener("focus", onFocus); };
   }, [tab]);
 
   const openDetails = async (record: MedicalRecord) => {
@@ -122,13 +144,13 @@ export default function MedicalRecords({ canUpload, canDownload }: { canUpload: 
 
   const handleRequest = async (event: FormEvent) => {
     event.preventDefault();
-    const patient = patients.find(item => String(item.link_id) === requestPatient);
-    if (!patient || patient.verification_status !== "Verified" || scope.length === 0) {
-      setError("Choose a verified linked patient and at least one record category."); return;
+    if (!shareId.trim() || scope.length === 0) {
+      setError("Enter the patient's SehatLink Share ID and at least one record category."); return;
     }
     setBusy(true); setError(""); setSuccess("");
     try {
-      await requestRecordAccess({ local_mrn: patient.local_mrn, purpose: purpose.trim(), requested_scope: scope, duration_days: duration });
+      await requestRecordAccess({ share_id: shareId.trim(), purpose: purpose.trim(), requested_scope: scope, duration_days: duration });
+      setShareId("");
       setPurpose("");
       setSuccess("Access request sent. The patient must approve selected records in their Medical Vault.");
       setRequests(await listHospitalAccessRequests());
@@ -188,7 +210,7 @@ export default function MedicalRecords({ canUpload, canDownload }: { canUpload: 
       </div>
       {loading ? <div className="records-state"><span className="spinner"/> Loading authorized records…</div> : records.length === 0 ? <div className="records-state empty"><Search size={24}/><strong>No authorized records found</strong><span>Patient-shared records appear after patient approval. Hospital uploads require a verified patient link.</span></div> :
         <div className="records-table-wrap"><table className="records-table"><thead><tr><th>Record / Patient</th><th>Category</th><th>Source</th><th>Consent</th><th>Record date</th><th/></tr></thead><tbody>{records.map(record => <tr key={record.record_id}>
-          <td><button className="record-link" onClick={() => void openDetails(record)}><strong>{record.record_title}</strong><small>{record.patient_name} · {record.file_name || "No file"}</small></button></td>
+          <td><button className="record-link" onClick={() => void openDetails(record)}><strong>{record.record_title}</strong><small>{record.patient_name} · Record no. SLR-{record.record_number} · {record.file_name || "No file"}</small></button></td>
           <td>{record.record_category}</td>
           <td><span className={`record-source ${record.access_source}`}><span/>{record.access_source === "hospital_contributed" ? "Hospital-contributed" : "Patient-shared"}</span><small className="record-source-facility">{record.source_facility_name || record.source_type}</small></td>
           <td><span className={`record-consent ${record.consent_status === "Active" ? "active" : "neutral"}`}>{record.consent_status}</span>{record.consent_expires_at && <small className="record-expires">Until {fmtDate(record.consent_expires_at)}</small>}</td>
@@ -212,11 +234,12 @@ export default function MedicalRecords({ canUpload, canDownload }: { canUpload: 
     {tab === "requests" && <div className="records-request-grid">
       <section className="card records-panel"><div className="records-toolbar"><div><h2>Request record access</h2><p>The patient controls which records are shared and can revoke access at any time.</p></div></div>
         <form className="records-form" onSubmit={handleRequest}>
-          <label>Verified linked patient<select required value={requestPatient} onChange={e => setRequestPatient(e.target.value)}><option value="">Select patient</option>{patients.filter(p => p.verification_status === "Verified").map(p => <option key={p.link_id} value={p.link_id}>{p.patient_name} · {p.local_mrn}</option>)}</select></label>
+          <label>Patient SehatLink Share ID<input required value={shareId} onChange={e => setShareId(e.target.value)} placeholder="SL-xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx" autoCapitalize="characters" autoComplete="off"/></label>
+          <p className="muted">The Share ID identifies the account only. The patient must approve specific records before this hospital can view them; no hospital link is created.</p>
           <label>Purpose<input required minLength={3} maxLength={500} value={purpose} onChange={e => setPurpose(e.target.value)} placeholder="Reason for requesting access"/></label>
           <fieldset><legend>Requested record categories</legend><div className="records-scope-grid">{categories.map(item => <label key={item}><input type="checkbox" checked={scope.includes(item)} onChange={() => toggleScope(item)}/>{item}</label>)}</div></fieldset>
           <label>Requested duration<select value={duration} onChange={e => setDuration(Number(e.target.value))}><option value={7}>7 days</option><option value={30}>30 days</option><option value={60}>60 days</option><option value={90}>90 days</option></select></label>
-          <button className="button primary" disabled={busy || patients.every(p => p.verification_status !== "Verified")}><LockKeyhole size={15}/>{busy ? "Sending…" : "Send patient request"}</button>
+          <button className="button primary" disabled={busy || !shareId.trim()}><LockKeyhole size={15}/>{busy ? "Sending…" : "Send patient request"}</button>
         </form>
       </section>
       <section className="card records-panel"><div className="records-toolbar"><div><h2>Request history</h2><p>Approval does not include records outside the selected scope.</p></div></div>

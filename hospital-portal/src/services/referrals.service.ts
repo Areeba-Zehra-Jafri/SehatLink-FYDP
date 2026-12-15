@@ -2,7 +2,7 @@ import api from "./api";
 
 export type ReferralStatus = "Draft" | "Created" | "Submitted" | "Received" | "Under Review" | "Accepted" | "Rejected" | "Completed";
 export type Referral = {
-  referral_id: number; request_reference: string; patient_id: number; patient_name: string;
+  referral_id: number; request_reference: string; patient_id: number; patient_name: string; patient_referral_id?: string;
   sending_facility_id: string; sending_hospital: string; receiving_facility_id: string; receiving_hospital: string;
   referral_reason: string; status: ReferralStatus; rejection_reason: string | null; specialty_id: number | null;
   created_at: string; updated_at: string; referral_direction: "Incoming" | "Outgoing";
@@ -25,7 +25,7 @@ export async function listReferralPatients() { return (await api.get<Reply<Refer
 export async function listReferralFacilities() { return (await api.get<Reply<ReferralFacility[]>>("/hospital/referrals/facilities")).data; }
 export async function listFacilitySpecialties(facilityId: string) { return (await api.get<Reply<ReferralSpecialty[]>>(`/hospital/referrals/facilities/${encodeURIComponent(facilityId)}/specialties`)).data; }
 export async function listFacilityDoctors(facilityId: string) { return (await api.get<Reply<ReferralDoctor[]>>(`/hospital/referrals/facilities/${encodeURIComponent(facilityId)}/doctors`)).data; }
-export async function createReferral(input: { patient_id: number; receiving_facility_id: string; specialty_id?: number; doctor_id?: number; priority: "Routine" | "Urgent" | "Emergency"; referral_reason: string; clinical_summary: string }) { return (await api.post<Reply<Referral>>("/hospital/referrals", input)).data; }
+export async function createReferral(input: { patient_referral_id: string; receiving_facility_id: string; specialty_id?: number; doctor_id?: number; priority: "Routine" | "Urgent" | "Emergency"; referral_reason: string; clinical_summary: string }) { return (await api.post<Reply<Referral>>("/hospital/referrals", input)).data; }
 export async function updateReferralStatus(id: number, input: { status: ReferralStatus; remarks?: string; rejection_reason?: string }) { return (await api.patch<Reply<Referral>>(`/hospital/referrals/${id}/status`, input)).data; }
 export async function listReferralAttachments(id: number) { return (await api.get<Reply<ReferralAttachment[]>>(`/hospital/referrals/${id}/attachments`)).data; }
 export async function uploadReferralAttachment(id: number, file: File) {

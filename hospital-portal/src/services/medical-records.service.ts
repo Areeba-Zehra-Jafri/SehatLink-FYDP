@@ -14,6 +14,7 @@ export interface LinkedPatient {
 
 export interface MedicalRecord {
   record_id: number;
+  record_number: string;
   patient_id: number;
   patient_name: string;
   record_title: string;
@@ -127,7 +128,7 @@ export async function listPatientConsentStatuses() {
 }
 
 export async function requestRecordAccess(input: {
-  local_mrn: string;
+  share_id: string;
   purpose: string;
   requested_scope: RecordCategory[];
   duration_days: number;

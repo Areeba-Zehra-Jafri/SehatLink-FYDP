@@ -16,20 +16,17 @@ export type ProfileBundle = { profile: FacilityProfile; departments: FacilityAss
 export type OperationalReport = {
   operational_id: number; facility_id: string; service_id: number | null; service_name: string | null;
   operational_status: "Available" | "Limited" | "Under Pressure" | "Unavailable" | "Unknown";
-  total_capacity: number | null; available_capacity: number | null; updated_by: number | null;
+  updated_by: number | null;
   updated_by_name: string | null; source_url: string | null; verification_status: string | null;
   last_updated: string; notes: string | null; is_mock: boolean;
-  occupied_beds: number | null; general_ward_total: number | null; general_ward_available: number | null;
-  icu_total: number | null; icu_available: number | null; emergency_beds_total: number | null; emergency_beds_available: number | null;
+  icu_status: OperationalReport["operational_status"] | null;
   emergency_status: OperationalReport["operational_status"] | null; operating_hours: string | null; emergency_operating_hours: string | null;
   is_stale: boolean;
 };
 export type OperationalInput = {
   service_id: number | null; operational_status: OperationalReport["operational_status"];
-  total_capacity: number | null; occupied_beds: number | null; available_capacity: number | null;
-  general_ward_total: number | null; general_ward_available: number | null; icu_total: number | null; icu_available: number | null;
-  emergency_beds_total: number | null; emergency_beds_available: number | null; emergency_status: OperationalInput["operational_status"] | null;
-  operating_hours: string | null; emergency_operating_hours: string | null; last_updated: string;
+  icu_status: OperationalInput["operational_status"] | null; emergency_status: OperationalInput["operational_status"] | null;
+  operating_hours: string | null; emergency_operating_hours: string | null;
   source_url: string | null; notes: string | null;
 };
 type Reply<T> = { success: boolean; message?: string; data: T; total?: number };

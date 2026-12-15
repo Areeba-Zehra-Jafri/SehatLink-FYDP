@@ -17,7 +17,6 @@ import {
   LifeBuoy,
   LogOut,
   Menu,
-  Plus,
   Search,
   Settings,
   ShieldCheck,
@@ -365,8 +364,8 @@ function Portal({ session, onLogout }: { session: Session; onLogout: () => void 
               <strong>{session.user.full_name}</strong>
               <small>{isAdmin ? "Hospital Admin" : "Hospital Staff"}</small>
             </span>
-            <button aria-label="Sign out" onClick={onLogout}>
-              <LogOut size={16} />
+            <button aria-label="Sign out" onClick={onLogout} title="Sign out">
+              <LogOut size={16} /> <span>Sign out</span>
             </button>
           </div>
         </div>
@@ -405,6 +404,9 @@ function Portal({ session, onLogout }: { session: Session; onLogout: () => void 
             <button className="topbar-user">
               <span className="user-avatar small">{initials}</span>
               <ChevronDown size={15} />
+            </button>
+            <button type="button" className="topbar-signout" onClick={onLogout}>
+              <LogOut size={15} /> Sign out
             </button>
           </div>
         </header>
@@ -453,27 +455,27 @@ function Dashboard({ session }: { session: Session }) {
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const load = () => {
-    setLoading(true);
+  const load = (showSpinner = true) => {
+    if (showSpinner) setLoading(true);
     setError("");
     getDashboard().then(setData).catch(err => setError((err as { response?: { data?: { message?: string } } })?.response?.data?.message || "Unable to load facility dashboard.")).finally(() => setLoading(false));
   };
-  useEffect(() => { load(); }, []);
+  useEffect(() => { load(); const timer = window.setInterval(() => load(false), 5000); return () => window.clearInterval(timer); }, []);
   const stats = data?.statistics;
   const report = data?.operational.current_facility_report;
   const count = (value: number | null | undefined) => value == null ? "Not reported" : value.toLocaleString();
   return <>
-    <PageHeading eyebrow="HOSPITAL WORKSPACE" title={`Welcome, ${session.user.full_name}`} description={session.hospital.facility_name} action={<button className="button outline" onClick={load}><Activity size={16}/> Refresh</button>} />
+    <PageHeading eyebrow="HOSPITAL WORKSPACE" title={`Welcome, ${session.user.full_name}`} description={session.hospital.facility_name} action={<button className="button outline" onClick={() => load()}><Activity size={16}/> Refresh</button>} />
     {error && <div className="form-error" role="alert">{error}</div>}
     {loading && <div className="dashboard-loading"><span className="spinner"/> Loading facility data…</div>}
     {!loading && data && <>
       <section className="dashboard-facility-banner"><div><span className="eyebrow">FACILITY VERIFICATION</span><h2>{data.facility.facility_name}</h2><p>Verification status: <strong>{data.facility.verification_status || "Not reported"}</strong></p></div><button className="button outline" onClick={() => navigate("/profile")}>View profile <ArrowRight size={15}/></button></section>
       <section className="dashboard-metric-grid">
-        {[{label:"Staff",value:stats?.total_staff,icon:Users},{label:"Active staff",value:stats?.active_staff,icon:Check},{label:"Doctors",value:stats?.total_doctors,icon:Stethoscope},{label:"Departments",value:stats?.total_departments,icon:ClipboardList},{label:"Services",value:stats?.total_services,icon:Activity},{label:"Verified linked patients",value:stats?.linked_patients,icon:Users},{label:"Incoming referrals",value:stats?.incoming_referrals,icon:ArrowDownRight},{label:"Outgoing referrals",value:stats?.outgoing_referrals,icon:ArrowUpRight},{label:"Pending referrals",value:stats?.pending_referrals,icon:Clock3},{label:"Available beds",value:stats?.available_beds,icon:Plus}].map(({label,value,icon:Icon})=><article className="dashboard-metric card" key={label}><span className="stat-icon cyan"><Icon size={19}/></span><strong>{count(value)}</strong><small>{label}</small></article>)}
+        {[{label:"Staff",value:stats?.total_staff,icon:Users},{label:"Active staff",value:stats?.active_staff,icon:Check},{label:"Doctors",value:stats?.total_doctors,icon:Stethoscope},{label:"Departments",value:stats?.total_departments,icon:ClipboardList},{label:"Services",value:stats?.total_services,icon:Activity},{label:"Verified linked patients",value:stats?.linked_patients,icon:Users},{label:"Incoming referrals",value:stats?.incoming_referrals,icon:ArrowDownRight},{label:"Outgoing referrals",value:stats?.outgoing_referrals,icon:ArrowUpRight},{label:"Pending referrals",value:stats?.pending_referrals,icon:Clock3}].map(({label,value,icon:Icon})=><article className="dashboard-metric card" key={label}><span className="stat-icon cyan"><Icon size={19}/></span><strong>{count(value)}</strong><small>{label}</small></article>)}
       </section>
       <div className="dashboard-grid">
         <section className="card dashboard-ops"><div className="card-heading"><div><h3>Operational overview</h3><p>Latest facility report</p></div><button className="button outline small-button" onClick={() => navigate("/profile")}>Manage operations</button></div>
-          {!report ? <p>No facility operational report has been submitted.</p> : <><div className="dashboard-ops-values"><div><small>Status</small><strong>{report.operational_status || "Not reported"}</strong></div><div><small>Occupied / total beds</small><strong>{report.occupied_beds == null || report.total_capacity == null ? "Not reported" : `${report.occupied_beds} / ${report.total_capacity}`}</strong></div><div><small>Available beds</small><strong>{count(report.available_capacity)}</strong></div><div><small>Emergency status</small><strong>{report.emergency_status || "Not reported"}</strong></div></div><p className={report.is_stale ? "dashboard-stale" : "muted"}>{report.is_stale ? `This report is stale (older than ${data.stale_after_hours} hours).` : `Updated ${report.last_updated ? new Date(report.last_updated).toLocaleString() : "at an unknown time"}${report.updated_by_name ? ` by ${report.updated_by_name}` : ""}.`}</p></>}
+          {!report ? <p>No facility operational report has been submitted.</p> : <><div className="dashboard-ops-values"><div><small>General ward</small><strong>{report.operational_status || "Unknown"}</strong></div><div><small>ICU</small><strong>{report.icu_status || "Unknown"}</strong></div><div><small>Emergency ward</small><strong>{report.emergency_status || "Unknown"}</strong></div></div><p className={report.is_stale ? "dashboard-stale" : "muted"}>{report.is_stale ? `This report is stale (older than ${data.stale_after_hours} hours).` : `Updated ${report.last_updated ? new Date(report.last_updated).toLocaleString() : "at an unknown time"}${report.updated_by_name ? ` by ${report.updated_by_name}` : ""}.`}</p></>}
           <p>Services: {count(data.operational.services_summary.available)} available · {count(data.operational.services_summary.limited)} limited · {count(data.operational.services_summary.unavailable)} unavailable · {count(data.operational.services_summary.unreported)} unreported</p>
         </section>
         <section className="card"><div className="card-heading"><div><h3>Recent activity</h3><p>Facility-scoped updates</p></div><Activity size={20}/></div>

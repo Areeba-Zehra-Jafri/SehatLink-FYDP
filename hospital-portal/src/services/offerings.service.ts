@@ -19,8 +19,6 @@ export type ServiceOffering = {
   can_manage: boolean;
   operational_id: number | null;
   operational_status: "Available" | "Limited" | "Under Pressure" | "Unavailable" | "Unknown" | null;
-  total_capacity: number | null;
-  available_capacity: number | null;
   operational_notes: string | null;
   operational_source_url: string | null;
   operational_verification_status: string | null;
@@ -32,8 +30,6 @@ export type ServiceUpdateInput = {
   description: string;
   source_url: string | null;
   operational_status: NonNullable<ServiceOffering["operational_status"]>;
-  total_capacity: number | null;
-  available_capacity: number | null;
   notes: string | null;
 };
 type Reply<T> = { success: boolean; message?: string; data: T; total?: number };

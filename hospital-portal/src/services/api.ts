@@ -6,8 +6,9 @@ const api = axios.create({
   baseURL: import.meta.env.VITE_API_URL ?? import.meta.env.VITE_API_BASE_URL ?? "http://localhost:5000/api",
   withCredentials: true,
   withXSRFToken: true,
-  xsrfCookieName: "sehatlink_csrf",
+  xsrfCookieName: "sehatlink_hospital_csrf",
   xsrfHeaderName: "x-csrf-token",
+  headers: { "X-SehatLink-Client": "hospital" },
   timeout: 15000,
 });
 

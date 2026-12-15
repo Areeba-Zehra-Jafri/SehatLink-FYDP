@@ -8,9 +8,7 @@ export type DashboardData = {
     current_facility_report: null | {
       operational_status: string | null;
       emergency_status: string | null;
-      total_capacity: number | null;
-      occupied_beds: number | null;
-      available_capacity: number | null;
+      icu_status: string | null;
       last_updated: string | null;
       updated_by_name: string | null;
       is_stale: boolean;

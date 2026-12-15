@@ -41,3 +41,6 @@
 .staff-permission-picker label { display:flex; align-items:center; gap:8px; color:#526b66; font-size:13px; }
 .staff-permission-picker input { accent-color:#087d78; }
 @media(max-width:640px) { .staff-permission-picker { grid-template-columns:1fr; } }
+/* Keep account sign-out discoverable in the persistent sidebar. */
+.user-card button{display:flex;align-items:center;gap:5px;white-space:nowrap;font:600 10px 'DM Sans',sans-serif;color:#526176;padding:7px 8px;border-radius:6px}.user-card button:hover{background:#f2f5f9;color:#1f3a5a}
+.topbar-signout{display:inline-flex;align-items:center;gap:6px;border:1px solid #e5eaf0;border-radius:7px;background:#fff;color:#526176;padding:8px 10px;font:600 11px 'DM Sans',sans-serif;white-space:nowrap}.topbar-signout:hover{background:#f2f5f9;color:#1f3a5a}
