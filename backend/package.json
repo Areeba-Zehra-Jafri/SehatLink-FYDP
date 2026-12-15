@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "tsx --test tests/identity-crypto.test.ts tests/blob-storage.test.ts tests/email-delivery.test.ts tests/hospital-application.test.ts tests/hospital-registration-workflow.test.ts tests/hospital-phase2.test.ts tests/medical-record-access.test.ts tests/referral-workflow.test.ts",
+    "test": "tsx --test tests/identity-crypto.test.ts tests/blob-storage.test.ts tests/email-delivery.test.ts tests/hospital-application.test.ts tests/hospital-registration-workflow.test.ts tests/hospital-phase2.test.ts tests/medical-record-access.test.ts tests/referral-workflow.test.ts tests/auth-cookie-scope.test.ts",
     "check:blob-storage": "npm run build && node scripts/check-blob-storage.mjs",
     "services:dedupe:dry-run": "npm run build && node scripts/migrate-service-catalog.mjs",
     "services:dedupe:apply": "npm run build && node scripts/migrate-service-catalog.mjs --apply",

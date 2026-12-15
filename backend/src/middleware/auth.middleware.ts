@@ -22,6 +22,29 @@ export const isMockMode = () => process.env.APP_DATA_MODE !== "production";
 export const sha256 = (value: string) => createHash("sha256").update(value).digest();
 export const newSecret = (bytes = 48) => randomBytes(bytes).toString("base64url");
 
+const originList = (configured: string | undefined, defaults: string[]) =>
+  (configured || defaults.join(",")).split(",").map(value => value.trim()).filter(Boolean);
+
+export function appClientForRequest(req?: Pick<Request, "header">): "patient" | "hospital" | null {
+  const origin = req?.header("origin");
+  // Same-origin deployments omit Origin. In that case use the app's fixed
+  // client header; for cross-origin requests, always trust the browser Origin.
+  if (!origin) {
+    const client = req?.header("x-sehatlink-client");
+    return client === "patient" || client === "hospital" ? client : null;
+  }
+  if (originList(process.env.PATIENT_WEB_ORIGINS, ["http://localhost:3000", "http://localhost:5173", "http://127.0.0.1:3000", "http://127.0.0.1:5173"]).includes(origin)) return "patient";
+  if (originList(process.env.HOSPITAL_WEB_ORIGINS, ["http://localhost:3001", "http://localhost:5174", "http://127.0.0.1:3001", "http://127.0.0.1:5174"]).includes(origin)) return "hospital";
+  return null;
+}
+
+export function authCookieNames(req?: Pick<Request, "header">) {
+  const client = appClientForRequest(req);
+  if (client === "patient") return { access: "sehatlink_patient_access", refresh: "sehatlink_patient_refresh", csrf: "sehatlink_patient_csrf" };
+  if (client === "hospital") return { access: "sehatlink_hospital_access", refresh: "sehatlink_hospital_refresh", csrf: "sehatlink_hospital_csrf" };
+  return { access: "sehatlink_access", refresh: "sehatlink_refresh", csrf: "sehatlink_csrf" };
+}
+
 export const cookieOptions = (maxAge?: number) => ({
   httpOnly: true,
   secure: process.env.NODE_ENV === "production",
@@ -30,9 +53,9 @@ export const cookieOptions = (maxAge?: number) => ({
   ...(maxAge === undefined ? {} : { maxAge })
 });
 
-export function issueCsrfCookie(res: Response) {
+export function issueCsrfCookie(res: Response, req?: Pick<Request, "header">) {
   const csrf = newSecret(24);
-  res.cookie("sehatlink_csrf", csrf, {
+  res.cookie(authCookieNames(req).csrf, csrf, {
     httpOnly: false,
     secure: process.env.NODE_ENV === "production",
     sameSite: "lax",
@@ -42,10 +65,11 @@ export function issueCsrfCookie(res: Response) {
   return csrf;
 }
 
-export function clearAuthCookies(res: Response) {
-  res.clearCookie("sehatlink_access", cookieOptions());
-  res.clearCookie("sehatlink_refresh", { ...cookieOptions(), path: "/api/auth" });
-  res.clearCookie("sehatlink_csrf", {
+export function clearAuthCookies(res: Response, req?: Pick<Request, "header">) {
+  const names = authCookieNames(req);
+  res.clearCookie(names.access, cookieOptions());
+  res.clearCookie(names.refresh, { ...cookieOptions(), path: "/api/auth" });
+  res.clearCookie(names.csrf, {
     httpOnly: false,
     secure: process.env.NODE_ENV === "production",
     sameSite: "lax",
@@ -54,8 +78,9 @@ export function clearAuthCookies(res: Response) {
 }
 
 export function requireCsrf(req: AuthRequest, res: Response, next: NextFunction) {
-  if (!req.authViaCookie && !req.cookies?.sehatlink_refresh) return next();
-  const cookie = req.headers.cookie?.split(";").map(x => x.trim()).find(x => x.startsWith("sehatlink_csrf="))?.slice("sehatlink_csrf=".length);
+  const names = authCookieNames(req);
+  if (!req.authViaCookie && !req.cookies?.[names.refresh]) return next();
+  const cookie = req.cookies?.[names.csrf];
   const header = req.header("x-csrf-token");
   if (!cookie || !header || cookie !== header) {
     res.status(403).json({ success: false, message: "CSRF validation failed" });
@@ -72,9 +97,10 @@ export function requireCsrf(req: AuthRequest, res: Response, next: NextFunction)
 export function csrfForCookieSessions(req: Request, res: Response, next: NextFunction) {
   if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
   const usesBearer = Boolean(req.headers.authorization?.startsWith("Bearer "));
-  const hasAccessCookie = Boolean(req.cookies?.sehatlink_access);
+  const names = authCookieNames(req);
+  const hasAccessCookie = Boolean(req.cookies?.[names.access]);
   if (usesBearer || !hasAccessCookie) return next();
-  const cookie = req.cookies?.sehatlink_csrf;
+  const cookie = req.cookies?.[names.csrf];
   const header = req.header("x-csrf-token");
   if (!cookie || !header || cookie !== header) {
     res.status(403).json({ success: false, message: "CSRF validation failed" });
@@ -108,7 +134,7 @@ export async function authenticate(
 ) {
     const header = req.headers.authorization;
     const bearer = header?.startsWith("Bearer ") ? header.substring(7) : undefined;
-    const accessCookie = req.headers.cookie?.split(";").map(x => x.trim()).find(x => x.startsWith("sehatlink_access="))?.slice("sehatlink_access=".length);
+    const accessCookie = req.cookies?.[authCookieNames(req).access];
     const token = bearer || accessCookie;
     if (!token) {
       res.status(401).json({ success: false, message: "Authentication required" });
@@ -196,7 +222,7 @@ export async function requireVault(req: AuthRequest, res: Response, next: NextFu
        JOIN sehatlink.patient_vault v USING(vault_id)
        WHERE s.token_hash=$1 AND s.user_id=$2 AND s.revoked_at IS NULL
          AND s.auth_session_id=$4
-         AND s.expires_at>NOW() AND s.last_activity_at>NOW()-INTERVAL '5 minutes'
+         AND s.expires_at>NOW()
          AND v.is_mock=$3 AND v.patient_id=(SELECT patient_id FROM sehatlink.patient WHERE user_id=$2)`,
       [sha256(raw), req.user.user_id, isMockMode(), req.user.session_id]
     );

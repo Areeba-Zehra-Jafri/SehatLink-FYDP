@@ -10,7 +10,6 @@ export const OPERATIONAL_STATUSES = [
 
 export type OperationalStatus = (typeof OPERATIONAL_STATUSES)[number];
 
-const nonNegativeInt = z.number().int().min(0).max(100000).nullable().optional().transform(v => v ?? null);
 const httpOrEmptyUrl = z
   .union([
     z.string().trim().url().refine(value => ["http:", "https:"].includes(new URL(value).protocol), "Source URL must use HTTP or HTTPS"),
@@ -24,63 +23,13 @@ export const operationalReportInputSchema = z
     service_id: z.number().int().positive().nullable().optional().transform(v => v ?? null),
     operational_status: z.enum(OPERATIONAL_STATUSES),
     emergency_status: z.enum(OPERATIONAL_STATUSES).nullable().optional().transform(v => v ?? null),
-    total_capacity: nonNegativeInt,
-    occupied_beds: nonNegativeInt,
-    available_capacity: nonNegativeInt,
-    general_ward_total: nonNegativeInt,
-    general_ward_available: nonNegativeInt,
-    icu_total: nonNegativeInt,
-    icu_available: nonNegativeInt,
-    emergency_beds_total: nonNegativeInt,
-    emergency_beds_available: nonNegativeInt,
+    icu_status: z.enum(OPERATIONAL_STATUSES).nullable().optional().transform(v => v ?? null),
     operating_hours: z.string().trim().max(250).nullish().transform(v => v || null),
     emergency_operating_hours: z.string().trim().max(250).nullish().transform(v => v || null),
-    last_updated: z.iso.datetime({ offset: true }).optional(),
     source_url: httpOrEmptyUrl,
     notes: z.string().trim().max(5000).nullish().transform(v => v || null),
   })
-  .strict()
-  .superRefine((data, ctx) => {
-    const checkPair = (
-      avail: number | null,
-      total: number | null,
-      field: string,
-      label: string,
-    ) => {
-      if (avail !== null && total !== null && avail > total) {
-        ctx.addIssue({
-          code: "custom",
-          path: [field],
-          message: `Available ${label} cannot exceed total ${label}.`,
-        });
-      }
-    };
-
-    checkPair(data.available_capacity, data.total_capacity, "available_capacity", "beds/capacity");
-    checkPair(data.general_ward_available, data.general_ward_total, "general_ward_available", "general ward beds");
-    checkPair(data.icu_available, data.icu_total, "icu_available", "ICU beds");
-    checkPair(data.emergency_beds_available, data.emergency_beds_total, "emergency_beds_available", "emergency beds");
-
-    if (data.occupied_beds !== null && data.total_capacity !== null && data.occupied_beds > data.total_capacity) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["occupied_beds"],
-        message: "Occupied beds cannot exceed total beds.",
-      });
-    }
-    if (
-      data.occupied_beds !== null &&
-      data.available_capacity !== null &&
-      data.total_capacity !== null &&
-      data.occupied_beds + data.available_capacity > data.total_capacity
-    ) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["available_capacity"],
-        message: "Occupied beds plus available beds cannot exceed total beds.",
-      });
-    }
-  });
+  .strict();
 
 export type OperationalReportInput = z.infer<typeof operationalReportInputSchema>;
 

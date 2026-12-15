@@ -203,13 +203,8 @@ const serviceUpdateSchema = z.object({
   description: z.string().trim().max(5000),
   source_url: httpSourceUrl,
   operational_status: z.enum(["Available", "Limited", "Under Pressure", "Unavailable", "Unknown"]),
-  total_capacity: z.number().int().min(0).nullable(),
-  available_capacity: z.number().int().min(0).nullable(),
   notes: z.string().trim().max(2000).nullable(),
-}).strict().refine(data => data.total_capacity === null || data.available_capacity === null || data.available_capacity <= data.total_capacity, {
-  message: "Available capacity cannot exceed total capacity",
-  path: ["available_capacity"],
-});
+}).strict();
 
 // Hospital staff profile
 
@@ -1211,15 +1206,13 @@ router.get(
                   SELECT 1 FROM sehatlink.facility_service other
                   WHERE other.service_id = fs.service_id AND other.facility_id <> fs.facility_id
                 ) AS is_shared,
-                oi.operational_id, oi.operational_status, oi.total_capacity,
-                oi.available_capacity, oi.notes AS operational_notes,
+                oi.operational_id, oi.operational_status, oi.notes AS operational_notes,
                 oi.source_url AS operational_source_url, oi.verification_status AS operational_verification_status,
                 oi.last_updated
          FROM sehatlink.facility_service fs
          JOIN sehatlink.service s ON s.service_id = fs.service_id
          LEFT JOIN LATERAL (
-           SELECT x.operational_id, x.operational_status, x.total_capacity,
-                  x.available_capacity, x.notes, x.source_url,
+           SELECT x.operational_id, x.operational_status, x.notes, x.source_url,
                   x.verification_status, x.last_updated
            FROM sehatlink.hospital_operational_info x
            WHERE x.facility_id = fs.facility_id AND x.service_id = fs.service_id
@@ -1417,18 +1410,14 @@ router.put(
       }
       const operational = await client.query(
         `INSERT INTO sehatlink.hospital_operational_info
-           (facility_id, service_id, operational_status, total_capacity,
-            available_capacity, updated_by, source_url, verification_status,
+           (facility_id, service_id, operational_status, updated_by, source_url, verification_status,
             last_updated, notes, is_mock)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'Pending', NOW(), $8, $9)
-         RETURNING operational_id, operational_status, total_capacity,
-                   available_capacity, source_url, verification_status, last_updated, notes`,
+         VALUES ($1, $2, $3, $4, $5, 'Pending', NOW(), $6, $7)
+         RETURNING operational_id, operational_status, source_url, verification_status, last_updated, notes`,
         [
           req.staff!.facility_id,
           serviceId,
           data.operational_status,
-          data.total_capacity,
-          data.available_capacity,
           req.staff!.staff_id,
           data.source_url || null,
           data.notes,
@@ -1960,11 +1949,7 @@ router.get(
       const result = await pool
         .query(
           `SELECT oi.operational_id, oi.facility_id, oi.service_id, s.service_name,
-                  oi.operational_status, oi.emergency_status,
-                  oi.total_capacity, oi.occupied_beds, oi.available_capacity,
-                  oi.general_ward_total, oi.general_ward_available,
-                  oi.icu_total, oi.icu_available,
-                  oi.emergency_beds_total, oi.emergency_beds_available,
+                  oi.operational_status, oi.emergency_status, oi.icu_status,
                   oi.operating_hours, oi.emergency_operating_hours,
                   oi.updated_by, u.full_name AS updated_by_name, oi.source_url,
                   oi.verification_status, oi.last_updated, oi.notes, oi.is_mock
@@ -1980,7 +1965,7 @@ router.get(
           if (err?.code !== "42703") throw err;
           return pool.query(
             `SELECT oi.operational_id, oi.facility_id, oi.service_id, s.service_name,
-                    oi.operational_status, oi.total_capacity, oi.available_capacity,
+                    oi.operational_status, oi.emergency_status, oi.icu_status,
                     oi.updated_by, u.full_name AS updated_by_name, oi.source_url,
                     oi.verification_status, oi.last_updated, oi.notes, oi.is_mock
              FROM sehatlink.hospital_operational_info oi
@@ -2021,10 +2006,6 @@ router.post(
       return;
     }
     const data = parsed.data;
-    if (data.last_updated && new Date(data.last_updated).getTime() > Date.now() + 5 * 60 * 1000) {
-      res.status(400).json({ success: false, message: "Reporting time cannot be in the future" });
-      return;
-    }
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -2044,20 +2025,12 @@ router.post(
       const inserted = await client
         .query(
           `INSERT INTO sehatlink.hospital_operational_info
-             (facility_id, service_id, operational_status, emergency_status,
-              total_capacity, occupied_beds, available_capacity,
-              general_ward_total, general_ward_available,
-              icu_total, icu_available,
-              emergency_beds_total, emergency_beds_available,
+             (facility_id, service_id, operational_status, emergency_status, icu_status,
               operating_hours, emergency_operating_hours,
               updated_by, source_url, verification_status,
               last_updated, notes, is_mock)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 'Pending', COALESCE($18::timestamptz, NOW()), $19, $20)
-           RETURNING operational_id, facility_id, service_id, operational_status, emergency_status,
-             total_capacity, occupied_beds, available_capacity,
-             general_ward_total, general_ward_available,
-             icu_total, icu_available,
-             emergency_beds_total, emergency_beds_available,
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Pending', NOW(), $10, $11)
+           RETURNING operational_id, facility_id, service_id, operational_status, emergency_status, icu_status,
              operating_hours, emergency_operating_hours,
              updated_by, source_url, verification_status, last_updated, notes, is_mock`,
           [
@@ -2065,20 +2038,11 @@ router.post(
             data.service_id,
             data.operational_status,
             data.emergency_status,
-            data.total_capacity,
-            data.occupied_beds,
-            data.available_capacity,
-            data.general_ward_total,
-            data.general_ward_available,
-            data.icu_total,
-            data.icu_available,
-            data.emergency_beds_total,
-            data.emergency_beds_available,
+            data.icu_status,
             data.operating_hours,
             data.emergency_operating_hours,
             req.staff!.staff_id,
             data.source_url,
-            data.last_updated ?? null,
             data.notes,
             isMockMode(),
           ],
@@ -2087,22 +2051,20 @@ router.post(
           if (err?.code !== "42703") throw err;
           return client.query(
             `INSERT INTO sehatlink.hospital_operational_info
-               (facility_id, service_id, operational_status, total_capacity,
-                available_capacity, updated_by, source_url, verification_status,
-                last_updated, notes, is_mock)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 'Pending', COALESCE($8::timestamptz, NOW()), $9, $10)
+               (facility_id, service_id, operational_status, emergency_status, icu_status,
+                updated_by, source_url, verification_status, last_updated, notes, is_mock)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'Pending', NOW(), $8, $9)
              RETURNING operational_id, facility_id, service_id, operational_status,
-               total_capacity, available_capacity, updated_by, source_url,
+               emergency_status, icu_status, updated_by, source_url,
                verification_status, last_updated, notes, is_mock`,
             [
               req.staff!.facility_id,
               data.service_id,
               data.operational_status,
-              data.total_capacity,
-              data.available_capacity,
+              data.emergency_status,
+              data.icu_status,
               req.staff!.staff_id,
               data.source_url,
-              data.last_updated ?? null,
               data.notes,
               isMockMode(),
             ],
@@ -2172,12 +2134,9 @@ router.get("/records/consents", authenticate, requireHospitalStaff, requireHospi
        FROM sehatlink.consent c
        JOIN sehatlink.patient p ON p.patient_id = c.patient_id
        JOIN sehatlink.app_user u ON u.user_id = p.user_id
-       JOIN sehatlink.hospital_patient_link hpl
-         ON hpl.patient_id = c.patient_id AND hpl.facility_id = c.recipient_facility_id
        LEFT JOIN sehatlink.consent_record cr
          ON cr.consent_id = c.consent_id AND cr.patient_id = c.patient_id
        WHERE c.recipient_facility_id = $1 AND c.is_mock = $2 AND u.is_mock = $2 AND u.is_active = true
-         AND hpl.verification_status = 'Verified' AND hpl.is_mock = $2
        GROUP BY c.consent_id, c.patient_id, u.full_name
        ORDER BY c.granted_at DESC, c.consent_id DESC`,
       [req.staff!.facility_id, isMockMode()],
@@ -2194,7 +2153,7 @@ router.get("/records", authenticate, requireHospitalStaff, requireHospitalPermis
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid medical record filters", errors: parsed.error.issues });
   try {
     const result = await pool.query(
-      `SELECT m.record_id, m.patient_id, pu.full_name AS patient_name,
+        `SELECT m.record_id, m.record_number, m.patient_id, pu.full_name AS patient_name,
               m.record_title, m.record_category, m.record_date, m.description,
               m.file_name, m.file_type, m.file_size_bytes, m.storage_status,
               m.source_type, m.source_facility_id, source.facility_name AS source_facility_name,
@@ -2221,12 +2180,11 @@ router.get("/records", authenticate, requireHospitalStaff, requireHospitalPermis
          ORDER BY c0.granted_at DESC, c0.consent_id DESC LIMIT 1
        ) c ON true
        WHERE m.is_mock = $2 AND pu.is_mock = $2 AND pu.is_active = true
-         AND EXISTS (
-           SELECT 1 FROM sehatlink.hospital_patient_link hpl
-           WHERE hpl.patient_id = m.patient_id AND hpl.facility_id = $1
-             AND hpl.verification_status = 'Verified' AND hpl.is_mock = $2
-         )
-         AND ((m.source_type = 'Hospital' AND m.source_facility_id = $1) OR c.consent_id IS NOT NULL)
+         AND ((m.source_type = 'Hospital' AND m.source_facility_id = $1 AND EXISTS (
+                SELECT 1 FROM sehatlink.hospital_patient_link hpl
+                WHERE hpl.patient_id = m.patient_id AND hpl.facility_id = $1
+                  AND hpl.verification_status = 'Verified' AND hpl.is_mock = $2
+              )) OR c.consent_id IS NOT NULL)
          AND ($3::int IS NULL OR m.patient_id = $3)
          AND ($4::varchar IS NULL OR m.record_category = $4)
          AND ($5::date IS NULL OR m.record_date >= $5)
@@ -2292,7 +2250,7 @@ router.post("/records/upload", authenticate, requireHospitalStaff, requireHospit
           record_date, description, file_name, file_type, file_size_bytes,
           blob_reference, storage_status, source_type, is_mock)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'Uploaded', 'Hospital', $12)
-       RETURNING record_id, patient_id, record_title, record_category, record_date,
+       RETURNING record_id, record_number, patient_id, record_title, record_category, record_date,
                  description, file_name, file_type, file_size_bytes, storage_status,
                  source_type, created_at`,
       [parsed.data.patient_id, req.user!.user_id, req.staff!.facility_id, parsed.data.record_title,
@@ -2782,9 +2740,9 @@ router.get("/referrals/facilities", authenticate, requireHospitalStaff, requireH
     const result = await pool.query(
       `SELECT facility_id, facility_name, facility_type, city, area
        FROM sehatlink.healthcare_facility
-       WHERE is_mock = false AND facility_id <> $1
+       WHERE (is_mock = false OR is_mock = $1) AND facility_id <> $2
        ORDER BY facility_name`,
-      [req.staff!.facility_id]
+      [isMockMode(), req.staff!.facility_id]
     );
     res.json({ success: true, total: result.rowCount, data: result.rows });
   } catch {
@@ -2799,9 +2757,10 @@ router.get("/referrals/facilities/:facilityId/specialties", authenticate, requir
        FROM sehatlink.facility_specialty fs
        JOIN sehatlink.specialty s ON s.specialty_id = fs.specialty_id
        JOIN sehatlink.healthcare_facility f ON f.facility_id = fs.facility_id
-       WHERE fs.facility_id = $1 AND fs.is_mock = false AND f.is_mock = false
+       WHERE fs.facility_id = $1 AND (fs.is_mock = false OR fs.is_mock = $2)
+         AND (f.is_mock = false OR f.is_mock = $2)
        ORDER BY s.specialty_name`,
-      [req.params.facilityId]
+      [req.params.facilityId, isMockMode()]
     );
     res.json({ success: true, total: result.rowCount, data: result.rows });
   } catch {
@@ -2813,10 +2772,10 @@ router.get("/referrals/facilities/:facilityId/doctors", authenticate, requireHos
   try {
     const result = await pool.query(
       `SELECT d.doctor_id, d.doctor_name, d.specialty_id FROM sehatlink.doctor d
-       JOIN sehatlink.healthcare_facility f ON f.facility_id = d.facility_id AND f.is_mock = false
-       WHERE d.facility_id = $1 AND d.is_mock = false AND (d.is_active = true OR d.is_active IS NULL)
+       JOIN sehatlink.healthcare_facility f ON f.facility_id = d.facility_id AND (f.is_mock = false OR f.is_mock = $2)
+       WHERE d.facility_id = $1 AND (d.is_mock = false OR d.is_mock = $2) AND (d.is_active = true OR d.is_active IS NULL)
        ORDER BY d.doctor_name`,
-      [req.params.facilityId],
+      [req.params.facilityId, isMockMode()],
     );
     res.json({ success: true, total: result.rowCount, data: result.rows });
   } catch {
@@ -2826,7 +2785,7 @@ router.get("/referrals/facilities/:facilityId/doctors", authenticate, requireHos
 });
 
 const referralSchema = z.object({
-  patient_id: z.number().int().positive(),
+  patient_referral_id: z.string().trim().toUpperCase().regex(/^SLP-[A-F0-9]{16}$/),
   receiving_facility_id: z.string().min(1).max(30),
   specialty_id: z.number().int().positive().optional(),
   doctor_id: z.number().int().positive().optional(),
@@ -2874,29 +2833,24 @@ router.post(
 
       // Verify hospital-patient association
 
-      const link = await client.query(
-        `SELECT l.link_id
-         FROM sehatlink.hospital_patient_link l
-         JOIN sehatlink.patient p
-           ON l.patient_id = p.patient_id
+      const matchedPatient = await client.query(
+        `SELECT i.patient_id
+         FROM sehatlink.patient_referral_id i
          JOIN sehatlink.app_user u
-           ON p.user_id = u.user_id
-         WHERE l.patient_id = $1
-           AND l.facility_id = $2
-           AND l.verification_status = 'Verified'
-           AND l.is_mock = $3
+           ON u.user_id = (SELECT p.user_id FROM sehatlink.patient p WHERE p.patient_id=i.patient_id)
+         WHERE i.referral_id = $1 AND i.is_mock = $2
            AND u.is_mock = $3
            AND u.is_active = true
-         FOR SHARE OF l`,
-        [data.patient_id, staff.facility_id, isMockMode()]
+         FOR SHARE OF i`,
+        [data.patient_referral_id, isMockMode(), isMockMode()]
       );
 
-      if (link.rows.length !== 1) {
+      if (matchedPatient.rows.length !== 1) {
         await client.query("ROLLBACK");
 
         res.status(403).json({
           success: false,
-          message: "Verified patient association required"
+          message: "Patient SehatLink ID was not found"
         });
         return;
       }
@@ -2907,8 +2861,8 @@ router.post(
         `SELECT facility_id
          FROM sehatlink.healthcare_facility
          WHERE facility_id = $1
-           AND is_mock = false`,
-        [data.receiving_facility_id]
+           AND (is_mock = false OR is_mock = $2)`,
+        [data.receiving_facility_id, isMockMode()]
       );
 
       if (facility.rows.length !== 1) {
@@ -2927,10 +2881,11 @@ router.post(
            FROM sehatlink.facility_specialty
            WHERE facility_id = $1
              AND specialty_id = $2
-             AND is_mock = false`,
+             AND (is_mock = false OR is_mock = $3)`,
           [
             data.receiving_facility_id,
-            data.specialty_id
+            data.specialty_id,
+            isMockMode()
           ]
         );
 
@@ -2947,8 +2902,8 @@ router.post(
 
       if (data.doctor_id !== undefined) {
         const doctor = await client.query(
-          `SELECT doctor_id, specialty_id FROM sehatlink.doctor WHERE doctor_id = $1 AND facility_id = $2 AND is_mock = false AND is_active = true`,
-          [data.doctor_id, data.receiving_facility_id],
+          `SELECT doctor_id, specialty_id FROM sehatlink.doctor WHERE doctor_id = $1 AND facility_id = $2 AND (is_mock = false OR is_mock = $3) AND is_active = true`,
+          [data.doctor_id, data.receiving_facility_id, isMockMode()],
         );
         if (doctor.rowCount !== 1 || (data.specialty_id !== undefined && doctor.rows[0].specialty_id !== data.specialty_id)) {
           await client.query("ROLLBACK");
@@ -2979,11 +2934,11 @@ router.post(
          )
          VALUES (
            $1, $2, $3, $4, $5, $6, $7, $8, $9,
-            'Draft', $10, $11
+            'Submitted', $10, $11
          )
          RETURNING *`,
         [
-          data.patient_id,
+          matchedPatient.rows[0].patient_id,
           staff.facility_id,
           data.receiving_facility_id,
           staff.staff_id,
@@ -3010,8 +2965,8 @@ router.post(
             remarks
          )
          VALUES (
-           $1, NULL, 'Draft', $2,
-           'Referral draft created'
+           $1, NULL, 'Submitted', $2,
+           'Referral submitted to receiving hospital'
          )`,
         [referral.referral_id, staff.staff_id]
       );
@@ -3294,13 +3249,14 @@ router.get(
 
     try {
       const result = await pool.query(
-        `SELECT r.*, p.patient_id, u.full_name AS patient_name,
+        `SELECT r.*, p.patient_id, i.referral_id AS patient_referral_id, u.full_name AS patient_name,
                 sender.facility_name AS sending_hospital,
                 receiver.facility_name AS receiving_hospital,
                 sp.specialty_name, d.doctor_name,
                 CASE WHEN r.sending_facility_id = $2 THEN 'Outgoing' ELSE 'Incoming' END AS referral_direction
          FROM sehatlink.referral r
          JOIN sehatlink.patient p ON p.patient_id = r.patient_id
+         LEFT JOIN sehatlink.patient_referral_id i ON i.patient_id=p.patient_id AND i.is_mock=r.is_mock
          JOIN sehatlink.app_user u ON u.user_id = p.user_id AND u.is_mock = $3 AND u.is_active = true
          JOIN sehatlink.healthcare_facility sender ON sender.facility_id = r.sending_facility_id
          JOIN sehatlink.healthcare_facility receiver ON receiver.facility_id = r.receiving_facility_id
@@ -3517,29 +3473,36 @@ router.get("/referrals/:id/attachments/:attachmentId/download", authenticate, re
   });
 
 const accessRequestSchema=z.object({
-  local_mrn:z.string().trim().min(1).max(100),
+  share_id:z.string().trim().regex(/^SL-[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i),
   purpose:z.string().trim().min(3).max(500),
   requested_scope:z.array(z.enum(["Prescription","Lab Report","Medical Report","Discharge Summary","Other"])).min(1).max(5),
   duration_days:z.number().int().min(1).max(90)
 }).strict();
 
+const accessRequestAttempts = new Map<string,{count:number;resetAt:number}>();
+
 router.post("/access-requests",authenticate,requireCsrf,requireHospitalStaff,requireHospitalPermission("RECORDS_VIEW"),async(req:HospitalRequest,res)=>{
   const parsed=accessRequestSchema.safeParse(req.body);if(!parsed.success)return res.status(400).json({success:false,message:"Invalid access request",errors:parsed.error.issues});
+  const attemptKey=`${req.staff!.staff_id}:${req.ip||"unknown"}`;const now=Date.now();const attempts=accessRequestAttempts.get(attemptKey);
+  if(!attempts||attempts.resetAt<=now)accessRequestAttempts.set(attemptKey,{count:1,resetAt:now+60*60*1000});
+  else if(attempts.count>=20)return res.status(429).json({success:false,message:"Too many access requests. Try again later."});
+  else attempts.count++;
   const client=await pool.connect();
   try{await client.query("BEGIN");
-    const link=await client.query(`SELECT hpl.patient_id,p.user_id FROM sehatlink.hospital_patient_link hpl JOIN sehatlink.patient p USING(patient_id) JOIN sehatlink.app_user u USING(user_id) WHERE hpl.facility_id=$1 AND hpl.local_mrn=$2 AND hpl.verification_status='Verified' AND hpl.is_mock=$3 AND u.is_mock=$3 AND u.is_active=true`,[req.staff!.facility_id,parsed.data.local_mrn,isMockMode()]);
-    if(link.rowCount!==1){await client.query("ROLLBACK");return res.status(404).json({success:false,message:"No verified patient link exists for this hospital MRN."});}
-    await client.query(`UPDATE sehatlink.hospital_access_request SET status='Expired',updated_at=NOW() WHERE patient_id=$1 AND facility_id=$2 AND is_mock=$3 AND status='Pending' AND expires_at<=NOW()`,[link.rows[0].patient_id,req.staff!.facility_id,isMockMode()]);
+    const patient=await client.query(`SELECT v.patient_id,p.user_id FROM sehatlink.patient_vault v JOIN sehatlink.patient p USING(patient_id) JOIN sehatlink.app_user u USING(user_id) WHERE v.share_id=$1::uuid AND v.is_mock=$2 AND u.is_mock=$2 AND u.is_active=true`,[parsed.data.share_id.slice(3),isMockMode()]);
+    if(patient.rowCount!==1){await client.query("ROLLBACK");return res.status(404).json({success:false,message:"No patient account is available for this Share ID."});}
+    await client.query(`UPDATE sehatlink.hospital_access_request SET status='Expired',updated_at=NOW() WHERE patient_id=$1 AND facility_id=$2 AND is_mock=$3 AND status='Pending' AND expires_at<=NOW()`,[patient.rows[0].patient_id,req.staff!.facility_id,isMockMode()]);
     const expiryDays=Math.min(parsed.data.duration_days,7);
-    const created=await client.query(`INSERT INTO sehatlink.hospital_access_request(patient_id,facility_id,requested_by_staff_id,purpose,requested_scope,requested_duration_days,expires_at,is_mock) VALUES($1,$2,$3,$4,$5::jsonb,$6,NOW()+INTERVAL '7 days',$7) RETURNING request_id,status,created_at,expires_at`,[link.rows[0].patient_id,req.staff!.facility_id,req.staff!.staff_id,parsed.data.purpose,JSON.stringify(parsed.data.requested_scope),parsed.data.duration_days,isMockMode()]);
-    await client.query(`INSERT INTO sehatlink.notification(user_id,notification_type,title,body,entity_type,entity_id,is_mock) VALUES($1,'access_request','Hospital requested Medical Vault access',$2,'access_request',$3,$4)`,[link.rows[0].user_id,`${req.staff!.facility_id} requests selected records for ${parsed.data.purpose}. Review the scope and duration in your Medical Vault.`,String(created.rows[0].request_id),isMockMode()]);
+    const created=await client.query(`INSERT INTO sehatlink.hospital_access_request(patient_id,facility_id,requested_by_staff_id,purpose,requested_scope,requested_duration_days,expires_at,is_mock) VALUES($1,$2,$3,$4,$5::jsonb,$6,NOW()+INTERVAL '7 days',$7) RETURNING request_id,status,created_at,expires_at`,[patient.rows[0].patient_id,req.staff!.facility_id,req.staff!.staff_id,parsed.data.purpose,JSON.stringify(parsed.data.requested_scope),parsed.data.duration_days,isMockMode()]);
+    const facility=await client.query(`SELECT facility_name FROM sehatlink.healthcare_facility WHERE facility_id=$1`,[req.staff!.facility_id]);
+    await client.query(`INSERT INTO sehatlink.notification(user_id,notification_type,title,body,entity_type,entity_id,is_mock) VALUES($1,'access_request','Hospital requested Medical Vault access',$2,'access_request',$3,$4)`,[patient.rows[0].user_id,`${facility.rows[0]?.facility_name||"A hospital"} requests selected records for ${parsed.data.purpose}. Review the scope and duration in your Medical Vault.`,String(created.rows[0].request_id),isMockMode()]);
     await client.query(`INSERT INTO sehatlink.audit_log(actor_user_id,action,entity_type,entity_id,outcome,is_mock) VALUES($1,'CREATE_ACCESS_REQUEST','ACCESS_REQUEST',$2,'Success',$3)`,[req.user!.user_id,String(created.rows[0].request_id),isMockMode()]);await client.query("COMMIT");
     res.status(201).json({success:true,data:{...created.rows[0],requested_scope:parsed.data.requested_scope,expires_in_days:expiryDays}});
-  }catch(error:any){await client.query("ROLLBACK");if(error?.code==="42P01")return res.status(503).json({success:false,message:"Apply migration 001_patient_auth_vault.sql first."});if(error?.code==="23505")return res.status(409).json({success:false,message:"An active request already exists for this patient and hospital."});res.status(500).json({success:false,message:"Unable to create access request"});}finally{client.release();}
+  }catch(error:any){await client.query("ROLLBACK");if(error?.code==="42P01")return res.status(503).json({success:false,message:"Apply migration 001_patient_auth_vault.sql and 005_patient_share_id.sql first."});if(error?.code==="42703")return res.status(503).json({success:false,message:"Apply migration 005_patient_share_id.sql first."});if(error?.code==="23505")return res.status(409).json({success:false,message:"A pending request already exists for this patient and hospital. The patient can review it under Hospital access & consent."});res.status(500).json({success:false,message:"Unable to create access request"});}finally{client.release();}
 });
 
 router.get("/access-requests",authenticate,requireHospitalStaff,requireHospitalPermission("RECORDS_VIEW"),async(req:HospitalRequest,res)=>{
-  try{const result=await pool.query(`SELECT ar.request_id,ar.patient_id,p.full_name AS patient_name,
+  try{const result=await pool.query(`SELECT ar.request_id,ar.patient_id,u.full_name AS patient_name,
       ar.purpose,ar.requested_scope,ar.requested_duration_days,
       CASE WHEN ar.status='Granted' AND (c.revoked_at IS NOT NULL OR c.status='Revoked') THEN 'Revoked'
            WHEN ar.status='Granted' AND (c.status='Expired' OR c.expires_at IS NULL OR c.expires_at<=NOW()) THEN 'Expired'
@@ -3548,10 +3511,11 @@ router.get("/access-requests",authenticate,requireHospitalStaff,requireHospitalP
       ar.created_at,ar.expires_at,ar.decision_at,c.consent_id,c.expires_at AS consent_expires_at
     FROM sehatlink.hospital_access_request ar
     JOIN sehatlink.patient p ON p.patient_id=ar.patient_id
+    JOIN sehatlink.app_user u ON u.user_id=p.user_id AND u.is_mock=ar.is_mock AND u.is_active=true
     LEFT JOIN sehatlink.consent c ON c.consent_id=ar.consent_id AND c.patient_id=ar.patient_id AND c.is_mock=ar.is_mock
     WHERE ar.facility_id=$1 AND ar.is_mock=$2
     ORDER BY ar.created_at DESC`,[req.staff!.facility_id,isMockMode()]);res.json({success:true,total:result.rowCount,data:result.rows});}
-  catch(error:any){if(error?.code==="42P01")return res.status(503).json({success:false,message:"Apply migration 001_patient_auth_vault.sql first."});res.status(500).json({success:false,message:"Unable to load access requests"});}
+  catch(error:any){console.error("Hospital access-request history query failed",error?.code||"unknown");if(error?.code==="42P01")return res.status(503).json({success:false,message:"Apply migration 001_patient_auth_vault.sql first."});if(error?.code==="42703")return res.status(503).json({success:false,message:"Hospital access-request schema is out of date. Apply the required database migrations."});res.status(500).json({success:false,message:"Unable to load access requests"});}
 });
 
 const patientLinkSchema=z.object({

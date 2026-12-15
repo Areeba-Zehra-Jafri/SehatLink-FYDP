@@ -28,6 +28,33 @@ router.get("/status",async(req:AuthRequest,res)=>{
   }catch(error:any){if(error?.code==="42P01")return res.status(503).json({success:false,message:"Apply migration 001_patient_auth_vault.sql and configure identity encryption keys."});res.status(500).json({success:false,message:"Unable to read Medical Vault status"});}
 });
 
+router.get("/share-id",requireVault,async(req:AuthRequest,res)=>{
+  try{
+    const patient=await me(req.user!.user_id);
+    if(!patient)return res.status(404).json({success:false,message:"Patient profile not found"});
+    const result=await pool.query(`SELECT share_id FROM sehatlink.patient_vault WHERE patient_id=$1 AND is_mock=$2`,[patient.patient_id,isMockMode()]);
+    if(result.rowCount!==1)return res.status(404).json({success:false,message:"Medical Vault is not activated"});
+    res.json({success:true,data:{share_id:`SL-${String(result.rows[0].share_id).toLowerCase()}`}});
+  }catch(error:any){
+    if(error?.code==="42703")return res.status(503).json({success:false,message:"Apply migration 005_patient_share_id.sql first."});
+    res.status(500).json({success:false,message:"Unable to load patient Share ID"});
+  }
+});
+
+router.post("/share-id/rotate",requireCsrf,requireVault,async(req:AuthRequest,res)=>{
+  try{
+    const patient=await me(req.user!.user_id);
+    if(!patient)return res.status(404).json({success:false,message:"Patient profile not found"});
+    const result=await pool.query(`UPDATE sehatlink.patient_vault SET share_id=gen_random_uuid(),updated_at=NOW() WHERE patient_id=$1 AND is_mock=$2 RETURNING share_id`,[patient.patient_id,isMockMode()]);
+    if(result.rowCount!==1)return res.status(404).json({success:false,message:"Medical Vault is not activated"});
+    await pool.query(`INSERT INTO sehatlink.audit_log(actor_user_id,action,entity_type,entity_id,outcome,is_mock) VALUES($1,'ROTATE_SHARE_ID','PATIENT_VAULT',$2,'Success',$3)`,[req.user!.user_id,String(patient.patient_id),isMockMode()]);
+    res.json({success:true,message:"Share ID rotated. Requests using the previous ID can no longer be created.",data:{share_id:`SL-${String(result.rows[0].share_id).toLowerCase()}`}});
+  }catch(error:any){
+    if(error?.code==="42703")return res.status(503).json({success:false,message:"Apply migration 005_patient_share_id.sql first."});
+    res.status(500).json({success:false,message:"Unable to rotate patient Share ID"});
+  }
+});
+
 router.post("/activate",requireCsrf,async(req:AuthRequest,res)=>{
   const parsed=z.object({cnic:z.string().regex(/^(\d{5}-\d{7}-\d|\d{13})$/),pin:pinSchema,confirm_pin:pinSchema}).strict().refine(x=>x.pin===x.confirm_pin,{path:["confirm_pin"],message:"PINs do not match"}).safeParse(req.body);
   if(!parsed.success)return res.status(400).json({success:false,message:"Enter a valid 13-digit CNIC and matching six-digit PIN",errors:parsed.error.issues});
@@ -61,7 +88,7 @@ router.post("/lock",requireCsrf,async(req:AuthRequest,res)=>{
 router.post("/activity",requireCsrf,requireVault,async(_req,res)=>res.json({success:true}));
 
 router.get("/records",requireVault,async(req:AuthRequest,res)=>{
-  try{const result=await pool.query(`SELECT m.record_id,m.record_title,m.record_category,m.record_date,m.description,m.file_name,m.file_type,m.file_size_bytes,m.storage_status,m.source_type,m.source_facility_id,m.created_at FROM sehatlink.medical_record m JOIN sehatlink.patient p USING(patient_id) WHERE p.user_id=$1 AND m.is_mock=$2 ORDER BY m.record_date DESC NULLS LAST,m.created_at DESC`,[req.user!.user_id,isMockMode()]);res.setHeader("Cache-Control","no-store, private");res.json({success:true,total:result.rowCount,data:result.rows});}catch{res.status(500).json({success:false,message:"Unable to load Medical Vault records"});}
+  try{const result=await pool.query(`SELECT m.record_id,m.record_number,m.record_title,m.record_category,m.record_date,m.description,m.file_name,m.file_type,m.file_size_bytes,m.storage_status,m.source_type,m.source_facility_id,m.created_at FROM sehatlink.medical_record m JOIN sehatlink.patient p USING(patient_id) WHERE p.user_id=$1 AND m.is_mock=$2 ORDER BY m.record_date DESC NULLS LAST,m.created_at DESC`,[req.user!.user_id,isMockMode()]);res.setHeader("Cache-Control","no-store, private");res.json({success:true,total:result.rowCount,data:result.rows});}catch{res.status(500).json({success:false,message:"Unable to load Medical Vault records"});}
 });
 
 router.post("/change-pin",requireCsrf,requireVault,async(req:AuthRequest,res)=>{

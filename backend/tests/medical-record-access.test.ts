@@ -27,7 +27,7 @@ test("a hospital may access its own contributed record only through a verified p
   });
 });
 
-test("patient records require explicit active record consent for the receiving facility", () => {
+test("patient records require explicit active record consent for the receiving facility, without a hospital link", () => {
   const base = {
     recordExists: true,
     verifiedLink: true,
@@ -40,6 +40,7 @@ test("patient records require explicit active record consent for the receiving f
     reason: "active_record_consent_required",
   });
   assert.equal(resolveHospitalRecordAccess({ ...base, activeConsent: { consent_id: 4 } }).allowed, true);
+  assert.equal(resolveHospitalRecordAccess({ ...base, verifiedLink: false, activeConsent: { consent_id: 4 } }).allowed, true);
   assert.deepEqual(resolveHospitalRecordAccess({ ...base, facilityId: "FAC-B", activeConsent: null }), {
     allowed: false,
     reason: "active_record_consent_required",
@@ -77,17 +78,17 @@ test("unknown and cross-facility records cannot be authorized for download", () 
   assert.equal(resolveHospitalRecordAccess({ recordExists: true, verifiedLink: true, sourceType: "Hospital", sourceFacilityId: "FAC-A", facilityId: "FAC-B", activeConsent: null }).allowed, false);
 });
 
-test("record authorization stops at a missing verified link and never checks out-of-facility consent", async () => {
+test("record authorization can use active patient consent without a hospital link", async () => {
   const calls: unknown[][] = [];
   const client = { query: async (...args: unknown[]) => {
     calls.push(args);
-    return calls.length === 1
-      ? { rowCount: 1, rows: [{ record_id: 7, patient_id: 12, source_type: "Patient", source_facility_id: null, patient_active: true }] }
-      : { rowCount: 0, rows: [] };
+    if (calls.length === 1) return { rowCount: 1, rows: [{ record_id: 7, patient_id: 12, source_type: "Patient", source_facility_id: null, patient_active: true }] };
+    if (calls.length === 2) return { rowCount: 0, rows: [] };
+    return { rowCount: 1, rows: [{ consent_id: 4 }] };
   } };
   const result = await authorizeHospitalRecord(client as never, 7, "FAC-A", true);
-  assert.equal(result.decision.allowed, false);
-  assert.equal(calls.length, 2);
+  assert.equal(result.decision.allowed, true);
+  assert.equal(calls.length, 3);
   assert.deepEqual(calls[1][1], [12, "FAC-A", true]);
 });
 

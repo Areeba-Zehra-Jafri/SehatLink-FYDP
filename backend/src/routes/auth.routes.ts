@@ -4,7 +4,7 @@ import jwt from "jsonwebtoken";
 import type { PoolClient } from "pg";
 import { z } from "zod";
 import { pool } from "../config/db";
-import { AuthRequest, authenticate, clearAuthCookies, cookieOptions, getJwtSecret, isMockMode, issueCsrfCookie, newSecret, requireCsrf, sha256 } from "../middleware/auth.middleware";
+import { AuthRequest, appClientForRequest, authCookieNames, authenticate, clearAuthCookies, cookieOptions, getJwtSecret, isMockMode, issueCsrfCookie, newSecret, requireCsrf, sha256 } from "../middleware/auth.middleware";
 import { createOtp, hashOtp, otpHashCandidates, type EmailOtpPurpose } from "../services/otp";
 import { emailOtpDeliveryMode, safeMailErrorCode, sendOtpEmail } from "../services/email-delivery";
 
@@ -47,10 +47,11 @@ function rateLimit(limit: number, windowMs: number) {
   };
 }
 
-function setSessionCookies(res: Response, access: string, refresh: string) {
-  res.cookie("sehatlink_access", access, cookieOptions(ACCESS_MS));
-  res.cookie("sehatlink_refresh", refresh, { ...cookieOptions(REFRESH_DAYS * 86400000), path: "/api/auth" });
-  const csrf = issueCsrfCookie(res);
+function setSessionCookies(req: Request, res: Response, access: string, refresh: string) {
+  const names = authCookieNames(req);
+  res.cookie(names.access, access, cookieOptions(ACCESS_MS));
+  res.cookie(names.refresh, refresh, { ...cookieOptions(REFRESH_DAYS * 86400000), path: "/api/auth" });
+  const csrf = issueCsrfCookie(res, req);
   return csrf;
 }
 
@@ -65,7 +66,7 @@ async function issueSession(user: { user_id: number; full_name: string; email: s
   const access = jwt.sign({ sid, client: clientType(req) }, getJwtSecret(), {
     subject: String(user.user_id), algorithm: "HS256", expiresIn: "15m"
   });
-  const csrf = clientType(req)==="web"?setSessionCookies(res, access, refresh):undefined;
+  const csrf = clientType(req)==="web"?setSessionCookies(req, res, access, refresh):undefined;
   const payload: Record<string, unknown> = {
     success: true,
     user: { user_id: user.user_id, full_name: user.full_name, email: user.email, role: user.role_name },
@@ -151,6 +152,7 @@ router.post("/register", rateLimit(5, 15 * 60 * 1000), async (req, res) => {
     const user = inserted.rows[0];
     const patient = await client.query(`INSERT INTO sehatlink.patient(user_id,city) VALUES($1,'Karachi') RETURNING patient_id`, [user.user_id]);
     patientId = patient.rows[0].patient_id;
+    await client.query(`INSERT INTO sehatlink.patient_referral_id(patient_id,is_mock,referral_id) VALUES($1,$2,'SLP-'||upper(encode(gen_random_bytes(8),'hex')))`, [patientId, user.is_mock]);
     await client.query(`INSERT INTO sehatlink.patient_account_security(user_id) VALUES($1)`, [user.user_id]);
     await client.query(`INSERT INTO sehatlink.patient_terms_acceptance(user_id,terms_version,accepted_from_ip) VALUES($1,$2,$3)`,[user.user_id,process.env.TERMS_VERSION||"2026-12",req.ip||null]);
     code = await createChallenge(client, user.user_id, "email", "verify", user.email);
@@ -266,7 +268,7 @@ router.post("/login", rateLimit(8, 15 * 60 * 1000), async (req, res) => {
 });
 
 router.post("/refresh", requireCsrf, rateLimit(30, 15 * 60 * 1000), async (req, res) => {
-  const raw = req.cookies?.sehatlink_refresh || req.header("x-refresh-token") || req.body?.refresh_token;
+  const raw = req.cookies?.[authCookieNames(req).refresh] || req.header("x-refresh-token") || req.body?.refresh_token;
   if (!raw || typeof raw !== "string") return res.status(401).json({ success: false, message: "Refresh session required" });
   const client = await pool.connect();
   try {
@@ -277,7 +279,7 @@ router.post("/refresh", requireCsrf, rateLimit(30, 15 * 60 * 1000), async (req, 
        WHERE s.refresh_token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>NOW()
          AND u.is_active=true AND u.is_mock=$2 FOR UPDATE OF s`, [sha256(raw), isMockMode()]
     );
-    if (session.rowCount !== 1) { await client.query("ROLLBACK"); clearAuthCookies(res); return res.status(401).json({ success: false, message: "Refresh session expired" }); }
+    if (session.rowCount !== 1) { await client.query("ROLLBACK"); clearAuthCookies(res, req); return res.status(401).json({ success: false, message: "Refresh session expired" }); }
     const user = session.rows[0];
     const refresh = newSecret();
     const nextSession = await client.query(
@@ -289,7 +291,7 @@ router.post("/refresh", requireCsrf, rateLimit(30, 15 * 60 * 1000), async (req, 
     await client.query("COMMIT");
     const sessionClient=user.client_type==="mobile"?"mobile":"web";
     const access = jwt.sign({ sid: nextSession.rows[0].session_id, client: sessionClient }, getJwtSecret(), { subject: String(user.user_id), algorithm: "HS256", expiresIn: "15m" });
-    const csrf = sessionClient==="web"?setSessionCookies(res, access, refresh):undefined;
+    const csrf = sessionClient==="web"?setSessionCookies(req, res, access, refresh):undefined;
     const payload: any = { success: true, user: { user_id: user.user_id, full_name: user.full_name, email: user.email, role: user.role_name }, ...(csrf?{csrf_token:csrf}:{}) };
     if (sessionClient === "mobile") Object.assign(payload, { access_token: access, refresh_token: refresh, expires_in: 900 });
     res.json(payload);
@@ -302,19 +304,19 @@ router.post("/refresh", requireCsrf, rateLimit(30, 15 * 60 * 1000), async (req, 
 
 router.post("/logout", authenticate, requireCsrf, async (req: AuthRequest, res) => {
   const sid = req.user!.session_id;
-  const refresh = req.cookies?.sehatlink_refresh || req.header("x-refresh-token") || req.body?.refresh_token;
+  const refresh = req.cookies?.[authCookieNames(req).refresh] || req.header("x-refresh-token") || req.body?.refresh_token;
   try {
     if (sid) await pool.query(`UPDATE sehatlink.auth_session SET revoked_at=COALESCE(revoked_at,NOW()) WHERE session_id=$1`, [sid]);
     if (refresh) await pool.query(`UPDATE sehatlink.auth_session SET revoked_at=COALESCE(revoked_at,NOW()) WHERE refresh_token_hash=$1`, [sha256(refresh)]);
     if (req.user) await pool.query(`UPDATE sehatlink.vault_session SET revoked_at=NOW() WHERE user_id=$1 AND auth_session_id=$2 AND revoked_at IS NULL`, [req.user.user_id, req.user.session_id]);
-    clearAuthCookies(res);
-    res.clearCookie("sehatlink_vault", cookieOptions());
+    clearAuthCookies(res, req);
+    if (appClientForRequest(req) !== "hospital") res.clearCookie("sehatlink_vault", cookieOptions());
     res.json({ success: true });
-  } catch { clearAuthCookies(res); res.json({ success: true }); }
+  } catch { clearAuthCookies(res, req); res.json({ success: true }); }
 });
 
 router.get("/me", async (req, res) => {
-  const token = req.header("authorization")?.replace(/^Bearer /, "") || req.cookies?.sehatlink_access;
+  const token = req.header("authorization")?.replace(/^Bearer /, "") || req.cookies?.[authCookieNames(req).access];
   if (!token) return res.status(401).json({ success: false, message: "Authentication required" });
   try {
     const decoded: any = jwt.verify(token, getJwtSecret(), { algorithms: ["HS256"] });
@@ -415,7 +417,7 @@ router.post("/reset-password", rateLimit(8, 60 * 60 * 1000), async (req, res) =>
     await client.query(`UPDATE sehatlink.auth_session SET revoked_at=NOW() WHERE user_id=$1 AND revoked_at IS NULL`, [userId]);
     await client.query(`UPDATE sehatlink.vault_session SET revoked_at=NOW() WHERE user_id=$1 AND revoked_at IS NULL`, [userId]);
     await client.query("COMMIT");
-    clearAuthCookies(res);
+    clearAuthCookies(res, req);
     res.json({ success: true, message: "Password reset; sign in again." });
   } catch (error: any) { await client.query("ROLLBACK"); if (error?.code === "42P01") return migrationUnavailable(res); res.status(500).json({ success: false, message: "Unable to reset password" }); }
   finally { client.release(); }

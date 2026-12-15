@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { pool } from "../config/db";
+import { isMockMode } from "../middleware/auth.middleware";
 
 const router = Router();
 const idPattern = /^[A-Za-z0-9_-]{1,30}$/;
@@ -8,6 +9,29 @@ const sendError = (res: Parameters<Parameters<typeof router.get>[1]>[1], error: 
   console.error(error);
   res.status(500).json({ success: false, message });
 };
+
+// Public, read-only snapshot of each hospital's latest facility or service report.
+router.get("/operational-status", async (_req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT DISTINCT ON (h.facility_id)
+         h.facility_id,h.facility_name,h.city,h.area,s.service_name,
+         oi.operational_status,oi.emergency_status,oi.icu_status,
+         oi.verification_status,oi.last_updated,
+         (oi.last_updated < NOW() - make_interval(hours => $1::int)) AS is_stale
+       FROM sehatlink.hospital_operational_info oi
+       JOIN sehatlink.healthcare_facility h ON h.facility_id=oi.facility_id
+       LEFT JOIN sehatlink.service s ON s.service_id=oi.service_id
+       WHERE (oi.is_mock=false OR oi.is_mock=$2)
+         AND (h.is_mock=false OR h.is_mock=$2)
+       ORDER BY h.facility_id, (oi.is_mock=$2) DESC, oi.last_updated DESC NULLS LAST, oi.operational_id DESC
+       LIMIT 20`,
+      [Number(process.env.OPERATIONAL_STALE_HOURS || 24), isMockMode()],
+    );
+    res.setHeader("Cache-Control", "no-store, max-age=0");
+    res.json({ success: true, total: result.rowCount, data: result.rows });
+  } catch (error) { sendError(res, error, "Unable to load live hospital operational information"); }
+});
 
 router.get("/discovery-filters", async (_req, res) => {
   try {
@@ -93,7 +117,7 @@ async function relation(req: Parameters<Parameters<typeof router.get>[1]>[0], re
 
 router.get("/facilities/:id/operational-info", async(req,res)=>{
   if(!idPattern.test(String(req.params.id))) return res.status(400).json({success:false,message:"Invalid facility ID"});
-  try { const result=await pool.query(`SELECT oi.operational_id,oi.facility_id,oi.service_id,s.service_name,oi.operational_status,oi.total_capacity,oi.available_capacity,oi.source_url,oi.verification_status,oi.last_updated FROM sehatlink.hospital_operational_info oi LEFT JOIN sehatlink.service s USING(service_id) WHERE oi.facility_id=$1 AND oi.is_mock=false ORDER BY oi.last_updated DESC NULLS LAST`,[req.params.id]); res.json({success:true,total:result.rowCount,data:result.rows}); }
+  try { const result=await pool.query(`SELECT oi.operational_id,oi.facility_id,oi.service_id,s.service_name,oi.operational_status,oi.emergency_status,oi.icu_status,oi.source_url,oi.verification_status,oi.last_updated FROM sehatlink.hospital_operational_info oi LEFT JOIN sehatlink.service s USING(service_id) WHERE oi.facility_id=$1 AND oi.is_mock=false ORDER BY oi.last_updated DESC NULLS LAST`,[req.params.id]); res.json({success:true,total:result.rowCount,data:result.rows}); }
   catch(error){sendError(res,error,"Unable to fetch operational information");}
 });
 

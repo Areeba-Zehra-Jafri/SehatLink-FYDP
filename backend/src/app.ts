@@ -14,8 +14,15 @@ const app = express();
 
 app.use(helmet());
 
-const allowedOrigins = new Set((process.env.WEB_ORIGINS || "http://localhost:3000,http://localhost:5173,http://localhost:5174,http://localhost:3001")
-  .split(",").map(value => value.trim()).filter(Boolean));
+const parseOrigins = (value: string | undefined, fallback: string[]) =>
+  (value || fallback.join(",")).split(",").map(origin => origin.trim()).filter(Boolean);
+const patientOrigins = parseOrigins(process.env.PATIENT_WEB_ORIGINS, ["http://localhost:3000", "http://localhost:5173", "http://127.0.0.1:3000", "http://127.0.0.1:5173"]);
+const hospitalOrigins = parseOrigins(process.env.HOSPITAL_WEB_ORIGINS, ["http://localhost:3001", "http://localhost:5174", "http://127.0.0.1:3001", "http://127.0.0.1:5174"]);
+const allowedOrigins = new Set([
+  ...parseOrigins(process.env.WEB_ORIGINS, []),
+  ...patientOrigins,
+  ...hospitalOrigins,
+]);
 app.use(cors({
   origin(origin, callback) {
     if (!origin || allowedOrigins.has(origin)) return callback(null, true);

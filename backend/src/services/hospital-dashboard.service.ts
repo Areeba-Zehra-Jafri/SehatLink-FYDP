@@ -84,11 +84,7 @@ export async function buildHospitalDashboard(facilityId: string, permissions: re
     ),
     pool
       .query(
-        `SELECT oi.operational_id, oi.operational_status, oi.emergency_status,
-                oi.total_capacity, oi.occupied_beds, oi.available_capacity,
-                oi.general_ward_total, oi.general_ward_available,
-                oi.icu_total, oi.icu_available,
-                oi.emergency_beds_total, oi.emergency_beds_available,
+        `SELECT oi.operational_id, oi.operational_status, oi.emergency_status, oi.icu_status,
                 oi.operating_hours, oi.emergency_operating_hours,
                 oi.last_updated, oi.notes, u.full_name AS updated_by_name
          FROM sehatlink.hospital_operational_info oi
@@ -102,8 +98,7 @@ export async function buildHospitalDashboard(facilityId: string, permissions: re
       .catch(async (err: any) => {
         if (err?.code !== "42703") throw err;
         return pool.query(
-          `SELECT oi.operational_id, oi.operational_status,
-                  oi.total_capacity, oi.available_capacity,
+          `SELECT oi.operational_id, oi.operational_status, oi.emergency_status, oi.icu_status,
                   oi.last_updated, oi.notes, u.full_name AS updated_by_name
            FROM sehatlink.hospital_operational_info oi
            LEFT JOIN sehatlink.hospital_staff hs ON hs.staff_id = oi.updated_by
@@ -115,12 +110,11 @@ export async function buildHospitalDashboard(facilityId: string, permissions: re
         );
       }),
     pool.query(
-      `SELECT fs.service_id, s.service_name, oi.operational_status,
-              oi.total_capacity, oi.available_capacity, oi.last_updated
+      `SELECT fs.service_id, s.service_name, oi.operational_status, oi.last_updated
        FROM sehatlink.facility_service fs
        JOIN sehatlink.service s ON s.service_id = fs.service_id
        LEFT JOIN LATERAL (
-         SELECT x.operational_status, x.total_capacity, x.available_capacity, x.last_updated
+         SELECT x.operational_status, x.last_updated
          FROM sehatlink.hospital_operational_info x
          WHERE x.facility_id = fs.facility_id AND x.service_id = fs.service_id AND x.is_mock = $2
          ORDER BY x.last_updated DESC NULLS LAST, x.operational_id DESC
@@ -158,8 +152,7 @@ export async function buildHospitalDashboard(facilityId: string, permissions: re
       [facilityId, mock],
     ),
     pool.query(
-      `SELECT oi.operational_id, oi.service_id, s.service_name, oi.operational_status,
-              oi.total_capacity, oi.available_capacity, oi.last_updated,
+      `SELECT oi.operational_id, oi.service_id, s.service_name, oi.operational_status, oi.last_updated,
               u.full_name AS updated_by_name
        FROM sehatlink.hospital_operational_info oi
        LEFT JOIN sehatlink.service s ON s.service_id = oi.service_id
@@ -194,13 +187,7 @@ export async function buildHospitalDashboard(facilityId: string, permissions: re
     ? {
         ...latestOp,
         emergency_status: latestOp.emergency_status ?? null,
-        occupied_beds: latestOp.occupied_beds ?? null,
-        general_ward_total: latestOp.general_ward_total ?? null,
-        general_ward_available: latestOp.general_ward_available ?? null,
-        icu_total: latestOp.icu_total ?? null,
-        icu_available: latestOp.icu_available ?? null,
-        emergency_beds_total: latestOp.emergency_beds_total ?? null,
-        emergency_beds_available: latestOp.emergency_beds_available ?? null,
+        icu_status: latestOp.icu_status ?? null,
         operating_hours: latestOp.operating_hours ?? facility.published_timings ?? null,
         emergency_operating_hours: latestOp.emergency_operating_hours ?? facility.published_emergency ?? null,
         is_stale: isReportStale(latestOp.last_updated),
@@ -226,8 +213,6 @@ export async function buildHospitalDashboard(facilityId: string, permissions: re
       incoming_referrals: referralCountsRes.rows[0]?.incoming_referrals ?? 0,
       outgoing_referrals: referralCountsRes.rows[0]?.outgoing_referrals ?? 0,
       pending_referrals: referralCountsRes.rows[0]?.pending_referrals ?? 0,
-      available_beds: currentFacilityOp?.available_capacity ?? null,
-      total_beds: currentFacilityOp?.total_capacity ?? null,
     }, permissions),
     operational: {
       current_facility_report: can("OPERATIONS_VIEW") ? currentFacilityOp : null,

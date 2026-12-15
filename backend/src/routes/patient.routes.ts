@@ -18,6 +18,14 @@ router.use((_req,res,next)=>{res.setHeader("Cache-Control","no-store, private");
 
 router.use(authenticate, requirePatient);
 
+router.get("/patients/referral-id", async (req: AuthRequest, res) => {
+  try {
+    const result = await pool.query(`SELECT i.referral_id FROM sehatlink.patient_referral_id i JOIN sehatlink.patient p USING(patient_id) WHERE p.user_id=$1 AND i.is_mock=$2`, [req.user!.user_id, isMockMode()]);
+    if (!result.rowCount) return res.status(503).json({success:false,message:"Apply migration 006_patient_referral_id.sql to enable your referral ID."});
+    res.json({success:true,data:{referral_id:result.rows[0].referral_id}});
+  } catch { res.status(503).json({success:false,message:"Referral ID is unavailable. Apply migration 006_patient_referral_id.sql."}); }
+});
+
 // Patient profile
 router.get("/patients/me", async (
   req: AuthRequest,
@@ -73,6 +81,7 @@ router.get("/records", requireVault, async (
     const result = await pool.query(
       `SELECT
           m.record_id,
+          m.record_number,
           m.record_title,
           m.record_category,
           TO_CHAR(m.record_date, 'YYYY-MM-DD') AS record_date,
@@ -426,6 +435,7 @@ router.post("/records", requireCsrf, requireVault, async (
        )
        RETURNING
          record_id,
+         record_number,
          record_title,
          record_category,
          storage_status`,
@@ -776,7 +786,7 @@ router.get("/records/:id/file",requireVault,async(req:AuthRequest,res)=>{
 });
 
 // Access requests are not permissions. Only a patient vault session can grant them.
-router.get("/access-requests", requireVault, async (req: AuthRequest, res) => {
+router.get("/access-requests", async (req: AuthRequest, res) => {
   try {
     const result = await pool.query(
       `SELECT ar.request_id,ar.facility_id,f.facility_name,ar.purpose,ar.requested_scope,
@@ -829,7 +839,7 @@ router.post("/access-requests/:id/grant", requireCsrf, requireVault, async (req:
   const recordIds=[...new Set(parsed.data.record_ids)];const client=await pool.connect();
   try{await client.query("BEGIN");const patient=await client.query(`SELECT patient_id FROM sehatlink.patient WHERE user_id=$1 FOR UPDATE`,[req.user!.user_id]);if(patient.rowCount!==1){await client.query("ROLLBACK");return res.status(404).json({success:false,message:"Patient profile not found"});}
     const request=await client.query(`SELECT ar.* FROM sehatlink.hospital_access_request ar WHERE ar.request_id=$1 AND ar.patient_id=$2 AND ar.status='Pending' AND ar.expires_at>NOW() AND ar.is_mock=$3 FOR UPDATE`,[id,patient.rows[0].patient_id,isMockMode()]);if(request.rowCount!==1){await client.query("ROLLBACK");return res.status(404).json({success:false,message:"Pending request not found"});}
-    const records=await client.query(`SELECT record_id,record_category FROM sehatlink.medical_record WHERE patient_id=$1 AND record_id=ANY($2::int[]) AND is_mock=$3 FOR SHARE`,[patient.rows[0].patient_id,recordIds,isMockMode()]);if(records.rowCount!==recordIds.length){await client.query("ROLLBACK");return res.status(403).json({success:false,message:"A selected record is not owned by this patient"});}
+    const records=await client.query(`SELECT record_id,record_category FROM sehatlink.medical_record WHERE patient_id=$1 AND record_id=ANY($2::int[]) AND is_mock=$3 AND storage_status='Uploaded' FOR SHARE`,[patient.rows[0].patient_id,recordIds,isMockMode()]);if(records.rowCount!==recordIds.length){await client.query("ROLLBACK");return res.status(403).json({success:false,message:"A selected record is unavailable for sharing"});}
     const requestedScope=Array.isArray(request.rows[0].requested_scope)?request.rows[0].requested_scope:[];if(records.rows.some(record=>!requestedScope.includes(record.record_category))){await client.query("ROLLBACK");return res.status(403).json({success:false,message:"A selected record is outside the hospital's requested scope"});}
     const consent=await client.query(`INSERT INTO sehatlink.consent(patient_id,recipient_facility_id,purpose,status,granted_at,expires_at,is_mock) VALUES($1,$2,$3,'Active',NOW(),NOW()+($4::int*INTERVAL '1 day'),$5) RETURNING consent_id,recipient_facility_id,status,granted_at,expires_at`,[patient.rows[0].patient_id,request.rows[0].facility_id,request.rows[0].purpose,request.rows[0].requested_duration_days,isMockMode()]);
     for(const recordId of recordIds){await client.query(`INSERT INTO sehatlink.consent_record(consent_id,record_id,patient_id) VALUES($1,$2,$3)`,[consent.rows[0].consent_id,recordId,patient.rows[0].patient_id]);await client.query(`INSERT INTO sehatlink.hospital_access_request_record(request_id,record_id,patient_id) VALUES($1,$2,$3)`,[id,recordId,patient.rows[0].patient_id]);}

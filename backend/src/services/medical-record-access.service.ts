@@ -14,8 +14,8 @@ export function resolveHospitalRecordAccess(input: {
   activeConsent: QueryResultRow | null;
 }): MedicalRecordAccessDecision {
   if (!input.recordExists) return { allowed: false, reason: "record_not_found" };
-  if (!input.verifiedLink) return { allowed: false, reason: "verified_link_required" };
   if (input.sourceType === "Hospital" && input.sourceFacilityId === input.facilityId) {
+    if (!input.verifiedLink) return { allowed: false, reason: "verified_link_required" };
     return { allowed: true, mode: "hospital_contributed", consent: null };
   }
   if (input.activeConsent) return { allowed: true, mode: "patient_shared", consent: input.activeConsent };
@@ -64,7 +64,7 @@ export async function authorizeHospitalRecord(
   );
 
   let activeConsent: QueryResultRow | null = null;
-  if (link.rowCount === 1 && !(record.source_type === "Hospital" && record.source_facility_id === facilityId)) {
+  if (!(record.source_type === "Hospital" && record.source_facility_id === facilityId)) {
     const consent = await client.query(
       `SELECT c.consent_id, c.purpose, c.granted_at, c.expires_at
        FROM sehatlink.consent c

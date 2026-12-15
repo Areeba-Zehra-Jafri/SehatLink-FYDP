@@ -28,6 +28,18 @@ router.use(requireSystemAdmin);
 router.use(csrfForCookieSessions);
 router.use(rateLimit(600, 60 * 60 * 1000, "admin-applications"));
 
+// Admin-only recovery: issue a new referral identifier without changing referral ownership/history.
+router.post("/patient-referral-id", async (req: AuthRequest, res) => {
+  const parsed = z.object({ user_id: z.number().int().positive() }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({success:false,message:"Valid patient user_id is required"});
+  try {
+    const updated = await pool.query(`UPDATE sehatlink.patient_referral_id i SET referral_id='SLP-'||upper(encode(gen_random_bytes(8),'hex')),updated_at=NOW() FROM sehatlink.patient p WHERE p.patient_id=i.patient_id AND p.user_id=$1 AND i.is_mock=$2 RETURNING i.referral_id`, [parsed.data.user_id, isMockMode()]);
+    if (!updated.rowCount) return res.status(404).json({success:false,message:"Patient referral ID not found"});
+    await pool.query(`INSERT INTO sehatlink.audit_log(actor_user_id,action,entity_type,entity_id,outcome,is_mock) VALUES($1,'ROTATE_PATIENT_REFERRAL_ID','PATIENT',$2,'Success',$3)`, [actor(req), String(parsed.data.user_id), isMockMode()]);
+    return res.json({success:true,data:{referral_id:updated.rows[0].referral_id}});
+  } catch { return res.status(503).json({success:false,message:"Unable to change ID. Confirm migration 006_patient_referral_id.sql is applied."}); }
+});
+
 const actor = (req: AuthRequest) => req.user!.user_id;
 const refParam = (value: unknown) => (typeof value === "string" && REFERENCE_PATTERN.test(value) ? value : null);
 const bad = (res: Response, message: string, errors?: unknown) => res.status(400).json({ success: false, message, ...(errors ? { errors } : {}) });
