@@ -1,3 +1,4 @@
+
 import app from "./app";
 import { testDatabaseConnection, pool } from "./config/db";
 
@@ -7,7 +8,7 @@ async function startServer() {
   try {
     await testDatabaseConnection();
 
-    app.listen(PORT, process.env.HOST || "127.0.0.1", () => {
+    app.listen(PORT, "0.0.0.0", () => {
       console.log(`SehatLink backend running on port ${PORT}`);
       console.log(`http://localhost:${PORT}`);
     });
