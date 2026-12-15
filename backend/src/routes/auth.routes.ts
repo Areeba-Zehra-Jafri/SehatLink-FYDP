@@ -245,71 +245,79 @@ router.post("/login", rateLimit(8, 15 * 60 * 1000), async (req, res) => {
   if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid login data" });
   try {
     const result = await pool.query(
-      `SELECT
-          u.user_id,
-          u.full_name,
-          u.email,
-          u.password_hash,
-          r.role_name
-       FROM sehatlink.app_user u
-       JOIN sehatlink.role r
-         ON u.role_id = r.role_id
-       WHERE LOWER(u.email) = $1
-         AND u.is_active = true
-         AND u.is_mock = true`,
-      [email]
+      `SELECT u.user_id,u.full_name,u.email,u.password_hash,u.is_mock,r.role_name,s.email_verified_at
+       FROM sehatlink.app_user u JOIN sehatlink.role r USING(role_id)
+       LEFT JOIN sehatlink.patient_account_security s USING(user_id)
+       WHERE LOWER(u.email)=$1 AND u.is_active=true AND u.is_mock=$2`,
+      [parsed.data.email, isMockMode()]
     );
     const user = result.rows[0];
-
-    if (
-      result.rows.length !== 1 ||
-      !(await bcrypt.compare(password, user.password_hash))
-    ) {
-      res.status(401).json({
-        success: false,
-        message: "Invalid email or password"
-      });
-      return;
-    }
-
-    const token = jwt.sign(
-      {},
-      getJwtSecret(),
-      {
-        subject: String(user.user_id),
-        algorithm: "HS256",
-        expiresIn: "1h"
-      }
-    );
-
-    res.json({
-      success: true,
-      message: "Login successful",
-      token,
-      user: {
-        user_id: user.user_id,
-        full_name: user.full_name,
-        email: user.email,
-        role: user.role_name
-      }
-    });
-
-  } catch (error) {
-    console.error("Login failed");
-
-    res.status(500).json({
-      success: false,
-      message: "Login failed"
-    });
+    const validPassword = user ? await bcrypt.compare(parsed.data.password, user.password_hash) : await bcrypt.compare(parsed.data.password, "$2a$12$invalid.invalid.invalid.invalid.invalid.invalid.invalid.invalid").catch(() => false);
+    if (!user || !validPassword) return res.status(401).json({ success: false, message: "Invalid email or password" });
+    // Email-code verification is a patient self-registration step. Hospital and
+    // platform accounts are provisioned through verified invitations or administrators.
+    if (String(user.role_name).toLowerCase() === "patient" && !user.email_verified_at) return res.status(403).json({ success: false, message: "Verify your email before signing in.", code: "EMAIL_NOT_VERIFIED" });
+    res.json(await issueSession(user, req, res));
+  } catch (error: any) {
+    if (error?.code === "42P01") return migrationUnavailable(res);
+    console.error("Login failed", error?.code || "unknown");
+    res.status(500).json({ success: false, message: "Login failed" });
   }
 });
 
-// Current logged-in user
-router.get("/me", authenticate, async (
-  req: AuthRequest,
-  res
-) => {
+router.post("/refresh", requireCsrf, rateLimit(30, 15 * 60 * 1000), async (req, res) => {
+  const raw = req.cookies?.sehatlink_refresh || req.header("x-refresh-token") || req.body?.refresh_token;
+  if (!raw || typeof raw !== "string") return res.status(401).json({ success: false, message: "Refresh session required" });
+  const client = await pool.connect();
   try {
+    await client.query("BEGIN");
+    const session = await client.query(
+      `SELECT s.session_id,s.user_id,s.client_type,u.full_name,u.email,u.is_mock,r.role_name
+       FROM sehatlink.auth_session s JOIN sehatlink.app_user u USING(user_id) JOIN sehatlink.role r USING(role_id)
+       WHERE s.refresh_token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>NOW()
+         AND u.is_active=true AND u.is_mock=$2 FOR UPDATE OF s`, [sha256(raw), isMockMode()]
+    );
+    if (session.rowCount !== 1) { await client.query("ROLLBACK"); clearAuthCookies(res); return res.status(401).json({ success: false, message: "Refresh session expired" }); }
+    const user = session.rows[0];
+    const refresh = newSecret();
+    const nextSession = await client.query(
+      `INSERT INTO sehatlink.auth_session(user_id,refresh_token_hash,expires_at,user_agent,is_mock,client_type)
+       VALUES($1,$2,NOW()+($3::int*INTERVAL '1 day'),$4,$5,$6) RETURNING session_id`,
+      [user.user_id, sha256(refresh), REFRESH_DAYS, req.header("user-agent")?.slice(0,500) ?? null, user.is_mock,user.client_type]
+    );
+    await client.query(`UPDATE sehatlink.auth_session SET revoked_at=NOW(),replaced_by=$1 WHERE session_id=$2`, [nextSession.rows[0].session_id, user.session_id]);
+    await client.query("COMMIT");
+    const sessionClient=user.client_type==="mobile"?"mobile":"web";
+    const access = jwt.sign({ sid: nextSession.rows[0].session_id, client: sessionClient }, getJwtSecret(), { subject: String(user.user_id), algorithm: "HS256", expiresIn: "15m" });
+    const csrf = sessionClient==="web"?setSessionCookies(res, access, refresh):undefined;
+    const payload: any = { success: true, user: { user_id: user.user_id, full_name: user.full_name, email: user.email, role: user.role_name }, ...(csrf?{csrf_token:csrf}:{}) };
+    if (sessionClient === "mobile") Object.assign(payload, { access_token: access, refresh_token: refresh, expires_in: 900 });
+    res.json(payload);
+  } catch (error: any) {
+    await client.query("ROLLBACK");
+    if (error?.code === "42P01") return migrationUnavailable(res);
+    res.status(500).json({ success: false, message: "Unable to refresh session" });
+  } finally { client.release(); }
+});
+
+router.post("/logout", authenticate, requireCsrf, async (req: AuthRequest, res) => {
+  const sid = req.user!.session_id;
+  const refresh = req.cookies?.sehatlink_refresh || req.header("x-refresh-token") || req.body?.refresh_token;
+  try {
+    if (sid) await pool.query(`UPDATE sehatlink.auth_session SET revoked_at=COALESCE(revoked_at,NOW()) WHERE session_id=$1`, [sid]);
+    if (refresh) await pool.query(`UPDATE sehatlink.auth_session SET revoked_at=COALESCE(revoked_at,NOW()) WHERE refresh_token_hash=$1`, [sha256(refresh)]);
+    if (req.user) await pool.query(`UPDATE sehatlink.vault_session SET revoked_at=NOW() WHERE user_id=$1 AND auth_session_id=$2 AND revoked_at IS NULL`, [req.user.user_id, req.user.session_id]);
+    clearAuthCookies(res);
+    res.clearCookie("sehatlink_vault", cookieOptions());
+    res.json({ success: true });
+  } catch { clearAuthCookies(res); res.json({ success: true }); }
+});
+
+router.get("/me", async (req, res) => {
+  const token = req.header("authorization")?.replace(/^Bearer /, "") || req.cookies?.sehatlink_access;
+  if (!token) return res.status(401).json({ success: false, message: "Authentication required" });
+  try {
+    const decoded: any = jwt.verify(token, getJwtSecret(), { algorithms: ["HS256"] });
     const result = await pool.query(
       `SELECT u.user_id,u.full_name,u.email,u.phone,r.role_name,p.patient_id,s.email_verified_at,s.phone_verified_at,
         EXISTS(SELECT 1 FROM sehatlink.patient_vault v WHERE v.patient_id=p.patient_id AND v.is_mock=u.is_mock) AS vault_activated

@@ -6,13 +6,15 @@ import discoveryRoutes from "./routes/discovery.routes";
 import authRoutes from "./routes/auth.routes";
 import patientRoutes from "./routes/patient.routes";
 import hospitalRoutes from "./routes/hospital.routes";
+import hospitalRegistrationRoutes from "./routes/hospital-registration.routes";
+import systemAdminRoutes from "./routes/system-admin.routes";
 import vaultRoutes from "./routes/vault.routes";
 
 const app = express();
 
 app.use(helmet());
 
-const allowedOrigins = new Set((process.env.WEB_ORIGINS || "http://localhost:3000,http://localhost:5173,http://localhost:3001")
+const allowedOrigins = new Set((process.env.WEB_ORIGINS || "http://localhost:3000,http://localhost:5173,http://localhost:5174,http://localhost:3001")
   .split(",").map(value => value.trim()).filter(Boolean));
 app.use(cors({
   origin(origin, callback) {
@@ -64,6 +66,8 @@ app.use("/api", discoveryRoutes);
 
 app.use("/api/auth", authRoutes);
 
+app.use("/api/hospital-registration", hospitalRegistrationRoutes);
+app.use("/api/system-admin/hospital-applications", systemAdminRoutes);
 app.use("/api/hospital", hospitalRoutes);
 app.use("/api/vault", vaultRoutes);
 

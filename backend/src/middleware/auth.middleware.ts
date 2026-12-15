@@ -64,6 +64,33 @@ export function requireCsrf(req: AuthRequest, res: Response, next: NextFunction)
   next();
 }
 
+/**
+ * Router-level CSRF guard for cookie-authenticated browser clients.
+ * Applies to unsafe methods only and is a no-op for Bearer (mobile/API) clients,
+ * which are not vulnerable to ambient-credential CSRF.
+ */
+export function csrfForCookieSessions(req: Request, res: Response, next: NextFunction) {
+  if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
+  const usesBearer = Boolean(req.headers.authorization?.startsWith("Bearer "));
+  const hasAccessCookie = Boolean(req.cookies?.sehatlink_access);
+  if (usesBearer || !hasAccessCookie) return next();
+  const cookie = req.cookies?.sehatlink_csrf;
+  const header = req.header("x-csrf-token");
+  if (!cookie || !header || cookie !== header) {
+    res.status(403).json({ success: false, message: "CSRF validation failed" });
+    return;
+  }
+  next();
+}
+
+export function requireSystemAdmin(req: AuthRequest, res: Response, next: NextFunction) {
+  if (req.user?.role_name.toUpperCase() !== "SYSTEM_ADMIN") {
+    res.status(403).json({ success: false, message: "SehatLink administrator access required" });
+    return;
+  }
+  next();
+}
+
 export function getJwtSecret(): string {
   const secret = process.env.JWT_SECRET;
 

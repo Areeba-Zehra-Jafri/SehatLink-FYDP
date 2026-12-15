@@ -33,10 +33,44 @@ async function getPrivateContainer(): Promise<ContainerClient> {
   return privateContainerPromise;
 }
 
-function assertReference(reference: string) {
-  if (!/^patient-records\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(reference)) {
+const UUID_PART = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+function assertReference(reference: string, prefix = "patient-records") {
+  if (!new RegExp(`^${prefix}/${UUID_PART}$`).test(reference)) {
     throw new Error("Invalid private blob reference");
   }
+}
+
+/** Hospital registration documents live under their own prefix in the same private container. */
+export const HOSPITAL_APPLICATION_PREFIX = "hospital-applications";
+
+export async function uploadHospitalApplicationDocument(bytes: Buffer, contentType: string) {
+  if (!validateFile(bytes, contentType)) throw new Error("Invalid application document file");
+  const reference = `${HOSPITAL_APPLICATION_PREFIX}/${randomUUID()}`;
+  const container = await getPrivateContainer();
+  await container.getBlockBlobClient(reference).uploadData(bytes, {
+    conditions: { ifNoneMatch: "*" },
+    blobHTTPHeaders: { blobContentType: contentType, blobCacheControl: "no-store" },
+  });
+  return reference;
+}
+
+export async function readHospitalApplicationDocument(reference: string) {
+  assertReference(reference, HOSPITAL_APPLICATION_PREFIX);
+  const container = await getPrivateContainer();
+  const blob = container.getBlobClient(reference);
+  const properties = await blob.getProperties();
+  if (!properties.contentLength || properties.contentLength > maxBytes) throw new Error("Stored document exceeds the download limit");
+  const contentType = (properties.contentType || "").split(";")[0].trim().toLowerCase();
+  if (!allowedTypes.has(contentType)) throw new Error("Stored document content type is not allowed");
+  const bytes = await blob.downloadToBuffer(0, properties.contentLength);
+  if (bytes.length !== properties.contentLength || !validateFile(bytes, contentType)) throw new Error("Stored document failed integrity validation");
+  return { bytes, contentType };
+}
+
+export async function deleteHospitalApplicationDocument(reference: string) {
+  assertReference(reference, HOSPITAL_APPLICATION_PREFIX);
+  const container = await getPrivateContainer();
+  await container.getBlobClient(reference).deleteIfExists({ deleteSnapshots: "include" });
 }
 
 export function validateFile(file: Buffer, contentType: string) {

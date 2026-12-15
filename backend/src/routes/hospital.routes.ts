@@ -14,6 +14,7 @@ import {
   authenticate,
   isMockMode,
   requireCsrf,
+  csrfForCookieSessions,
   AuthRequest
 } from "../middleware/auth.middleware";
 import { readPrivateBlob } from "../services/blob-storage";
@@ -21,6 +22,8 @@ import { identityLookupDigest, normalizePakistaniCnic } from "../services/identi
 
 const router = Router();
 router.use((_req,res,next)=>{res.setHeader("Cache-Control","no-store, private");next();});
+// Hospital portal sessions use httpOnly cookies, so every unsafe request needs CSRF validation.
+router.use(csrfForCookieSessions);
 const patientLinkAttempts=new Map<string,{count:number;resetAt:number}>();
 
 const medicalUpload = raw({
