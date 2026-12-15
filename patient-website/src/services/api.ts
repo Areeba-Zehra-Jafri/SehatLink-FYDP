@@ -5,12 +5,13 @@ export const markVaultActivity = () => { vaultUserActivityPending = true; };
 let refreshInProgress: Promise<unknown> | null = null;
 
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_URL,
+  baseURL: import.meta.env.VITE_API_URL ?? "http://localhost:5000/api",
   withCredentials: true,
   withXSRFToken: true,
-  xsrfCookieName: "sehatlink_csrf",
+  xsrfCookieName: "sehatlink_patient_csrf",
   xsrfHeaderName: "x-csrf-token",
   headers: {
+    "X-SehatLink-Client": "patient",
     "Content-Type": "application/json",
   },
   timeout: 15000,
