@@ -6,6 +6,8 @@
   "scripts": {
     "test": "tsx --test tests/identity-crypto.test.ts tests/blob-storage.test.ts tests/email-delivery.test.ts",
     "check:blob-storage": "npm run build && node scripts/check-blob-storage.mjs",
+    "services:dedupe:dry-run": "npm run build && node scripts/migrate-service-catalog.mjs",
+    "services:dedupe:apply": "npm run build && node scripts/migrate-service-catalog.mjs --apply",
     "smoke:api": "node scripts/smoke-api.mjs",
     "dev": "tsx watch src/server.ts",
     "build": "tsc",

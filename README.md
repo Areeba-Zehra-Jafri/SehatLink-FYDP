@@ -10,9 +10,11 @@ SehatLink is an FYDP prototype for patient-centric healthcare coordination. This
 - Hospital profiles with associated departments, specialties, services, published doctor profiles, sources, verification context and non-mock reported operational information.
 - Doctor profiles with OPD schedules, source information and hospital contact details.
 - Nearby PostGIS discovery with explicit browser permission, radius selection, OpenStreetMap/Leaflet facility markers, popups and directions links.
-- Public pages require no patient login. Authenticated modules and existing patient/hospital routes are retained.
+- Public healthcare discovery remains available without patient login.
+- Patient website includes patient registration/login, profile, Google sign-in setup, optional PIN-protected Medical Vault, document upload/retrieval, consent/access-request, referral and notification screens.
+- Shared backend includes patient and hospital access requests, identity linking, consent enforcement and authorized document retrieval. See `backend/docs/patient-account-integration.md` and `backend/docs/openapi.yaml`.
 
-All public healthcare data is retrieved through the existing Express API. The SQL backup was not modified. An additive, transactional location update was applied to the live database for OSM hospital listings with exact facility-name matches; each updated row records the OSM object URL and check time.
+All public healthcare data is retrieved through the existing Express API. The SQL backup is not used as the source of truth. An additive, transactional location update was applied to the live database for OSM hospital listings with exact facility-name matches; each updated row records the OSM object URL and check time.
 
 ## Architecture
 
@@ -56,7 +58,7 @@ GET /api/facilities/nearby?lat=24.86&lng=67.01&radius=5&specialty_id=12
 
 Copy `backend/.env.example` to `backend/.env` and provide the existing PostgreSQL connection values and JWT secret. Copy `patient-website/.env.example` to `patient-website/.env` and set `VITE_API_URL` to the API base URL (for example `http://localhost:5000/api`). Do not commit `.env` files.
 
-Requirements: Node.js, PostgreSQL with the existing SehatLink schema and PostGIS, and the database access configured for the backend. No schema migration is needed for this work.
+Requirements: Node.js, PostgreSQL with the existing SehatLink schema and PostGIS, and the database access configured for the backend. Patient account APIs require `backend/migrations/001_patient_auth_vault.sql`; it has not been run against Azure. See `backend/docs/patient-account-setup.md` for owner-role execution instructions.
 
 ```powershell
 cd backend
@@ -72,25 +74,30 @@ npm install
 npm run dev
 ```
 
-The backend CORS allowlist currently permits the existing local development origins in `backend/src/app.ts` (ports 3000, 3001 and 5173). Adjust it deliberately when selecting a deployment origin.
+The backend CORS allowlist reads `WEB_ORIGINS`; set exact development/deployment website origins.
 
 ## Checks performed
 
 - `backend`: `npm run build` — passed.
-- `patient-website`: `npm run build` — passed after adding Leaflet; Vite reports a bundle-size advisory because the map library is included in the main chunk.
+- `patient-website`: `npm run build` — passed; current production build completes without a bundle-size warning.
 - Live API: health check returned PostgreSQL connected; facility listing returned 214 rows total; specialties returned 96 entries; dynamic filters returned 52 areas, 25 facility types and 12 ownership values.
 - Live API: nephrology association filter returned 16 associated facilities; a combined search returned 2 matching results; an unmatched search returned 0; invalid specialty ID returned HTTP 400.
 - Live API: free-text nephrology search returned 16 facilities, all with an actual nephrology association; emergency search returned 28 facilities; area plus type filtering returned 7; facility and doctor pagination returned separate records across pages.
 - Live API: doctor list returned 597 non-mock doctors; a doctor profile and three schedule entries loaded; operational endpoint returned zero non-mock rows for the sampled facility; nearby PostGIS search returned 14 facilities.
 - Location update: 74 of 145 hospital records now have a name-matched OSM listing marked verified; 85 have coordinates total. Sixty hospital records still have no saved pin, and 11 existing pins remain pending because their OSM names did not exactly match the directory name.
 - `patient-website`: `npm run lint` — passed.
+- `backend`: `npm test` — 7 unit tests passed for CNIC/identity crypto, private document validation, OTP hashing, SMTP/development-mode selection and email templates.
+- `backend`: `npm run smoke:api` — passed against the running backend: public discovery succeeds; guest patient, record, Vault and hospital access is rejected; invalid registration is rejected before database writes.
 - Browser automation was not available in this environment; responsive behavior was implemented through CSS breakpoints but not verified by browser screenshots.
-- The repository does not have an established automated test runner; the discovery flows above were exercised against the running API and current PostgreSQL data.
+- Backend unit tests cover identity crypto and document validation. Read-only API smoke checks cover guest discovery and authentication guards. Patient-account database flows cannot be integration-tested until the owner applies the migration.
 
 ## Limitations and next phase
 
 - Current source and location verification values are incomplete; many mapped coordinates are pending review. Confirm candidate points before relying on directions.
 - No genuine non-mock operational rows were present for the sampled facility. Empty operational sections state that current operational information is unavailable.
 - The map depends on external OpenStreetMap tiles and therefore needs network access in the visitor's browser.
-- The patient dashboard, patient records and consent workflows, referral management, hospital portal, live HMIS/FHIR integrations, appointments, payments and telemedicine remain outside this public discovery milestone.
-- Recommended next work: review and confirm the healthcare directory's source/provenance and mapped locations, then collect API/browser evidence across mobile and desktop viewports.
+- No mobile app or hospital portal source is present in this checkout. Their shared API contract is documented, but teammate integration is not complete.
+- Google requires OAuth client configuration. Registration, password recovery and Vault PIN recovery use configurable Gmail SMTP; synthetic OTPs are development-only when SMTP credentials are absent. SMS verification still requires an SMS provider. Azure Blob requires a private container SAS; malware scanning is not implemented. CNIC is not verified by NADRA.
+- API throttling is process-local and needs a shared store for multi-instance deployments. Appointments, push notifications and live HMIS/FHIR are not implemented.
+- Do not enter real patient information or upload real medical files to this development system.
+- Recommended next work: apply the additive migration through `sehatlink_owner` after review, configure external providers/storage, and integrate the documented APIs with teammate mobile and hospital clients.
