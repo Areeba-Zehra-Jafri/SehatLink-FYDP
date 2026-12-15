@@ -41,6 +41,7 @@ import {
   type AuthorizedHospitalRequest,
 } from "../services/hospital-permissions";
 import { identityLookupDigest, normalizePakistaniCnic } from "../services/identity-crypto";
+import { validateReferralTransition, referralStatusValues, referralFacilityRole, writeReferralAudit } from "../services/referral-workflow";
 
 const router = Router();
 router.use((_req,res,next)=>{res.setHeader("Cache-Control","no-store, private");next();});
@@ -2766,9 +2767,9 @@ router.get("/referrals/patients", authenticate, requireHospitalStaff, requireHos
        JOIN sehatlink.patient p ON p.patient_id = l.patient_id
        JOIN sehatlink.app_user u ON u.user_id = p.user_id
        WHERE l.facility_id = $1 AND l.verification_status = 'Verified'
-         AND l.is_mock = true AND u.is_mock = true AND u.is_active = true
+         AND l.is_mock = $2 AND u.is_mock = $2 AND u.is_active = true
        ORDER BY u.full_name`,
-      [req.staff!.facility_id]
+      [req.staff!.facility_id, isMockMode()]
     );
     res.json({ success: true, total: result.rowCount, data: result.rows });
   } catch {
@@ -2808,11 +2809,30 @@ router.get("/referrals/facilities/:facilityId/specialties", authenticate, requir
   }
 });
 
+router.get("/referrals/facilities/:facilityId/doctors", authenticate, requireHospitalStaff, requireHospitalPermission("REFERRALS_CREATE", "REFERRALS_MANAGE"), async (req: HospitalRequest, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT d.doctor_id, d.doctor_name, d.specialty_id FROM sehatlink.doctor d
+       JOIN sehatlink.healthcare_facility f ON f.facility_id = d.facility_id AND f.is_mock = false
+       WHERE d.facility_id = $1 AND d.is_mock = false AND (d.is_active = true OR d.is_active IS NULL)
+       ORDER BY d.doctor_name`,
+      [req.params.facilityId],
+    );
+    res.json({ success: true, total: result.rowCount, data: result.rows });
+  } catch {
+    // A missing Phase 3 administration migration means is_active may be absent; fail closed.
+    res.status(503).json({ success: false, message: "Doctor selection is unavailable until hospital administration migrations are applied" });
+  }
+});
+
 const referralSchema = z.object({
   patient_id: z.number().int().positive(),
   receiving_facility_id: z.string().min(1).max(30),
   specialty_id: z.number().int().positive().optional(),
-  referral_reason: z.string().trim().min(5).max(2000)
+  doctor_id: z.number().int().positive().optional(),
+  priority: z.enum(["Routine", "Urgent", "Emergency"]).default("Routine"),
+  referral_reason: z.string().trim().min(5).max(1000),
+  clinical_summary: z.string().trim().min(5).max(5000)
 }).strict();
 
 router.post(
@@ -2864,11 +2884,11 @@ router.post(
          WHERE l.patient_id = $1
            AND l.facility_id = $2
            AND l.verification_status = 'Verified'
-           AND l.is_mock = true
-           AND u.is_mock = true
+           AND l.is_mock = $3
+           AND u.is_mock = $3
            AND u.is_active = true
          FOR SHARE OF l`,
-        [data.patient_id, staff.facility_id,isMockMode()]
+        [data.patient_id, staff.facility_id, isMockMode()]
       );
 
       if (link.rows.length !== 1) {
@@ -2925,6 +2945,18 @@ router.post(
         }
       }
 
+      if (data.doctor_id !== undefined) {
+        const doctor = await client.query(
+          `SELECT doctor_id, specialty_id FROM sehatlink.doctor WHERE doctor_id = $1 AND facility_id = $2 AND is_mock = false AND is_active = true`,
+          [data.doctor_id, data.receiving_facility_id],
+        );
+        if (doctor.rowCount !== 1 || (data.specialty_id !== undefined && doctor.rows[0].specialty_id !== data.specialty_id)) {
+          await client.query("ROLLBACK");
+          res.status(400).json({ success: false, message: "Doctor is not active at the receiving hospital" });
+          return;
+        }
+      }
+
       const reference =
         "SL-" + randomUUID();
 
@@ -2937,14 +2969,17 @@ router.post(
             receiving_facility_id,
             created_by,
             specialty_id,
+            doctor_id,
+            priority,
             referral_reason,
+            clinical_summary,
             status,
             request_reference,
             is_mock
          )
          VALUES (
-           $1, $2, $3, $4, $5, $6,
-           'Created', $7, $8
+           $1, $2, $3, $4, $5, $6, $7, $8, $9,
+            'Draft', $10, $11
          )
          RETURNING *`,
         [
@@ -2953,7 +2988,10 @@ router.post(
           data.receiving_facility_id,
           staff.staff_id,
           data.specialty_id ?? null,
+          data.doctor_id ?? null,
+          data.priority,
           data.referral_reason,
+          data.clinical_summary,
           reference,
           isMockMode()
         ]
@@ -2972,33 +3010,15 @@ router.post(
             remarks
          )
          VALUES (
-           $1, NULL, 'Created', $2,
-           'Referral created'
+           $1, NULL, 'Draft', $2,
+           'Referral draft created'
          )`,
         [referral.referral_id, staff.staff_id]
       );
 
       // Audit activity
 
-      await client.query(
-        `INSERT INTO sehatlink.audit_log (
-            actor_user_id,
-            action,
-            entity_type,
-            entity_id,
-            outcome,
-            is_mock
-         )
-         VALUES (
-           $1, 'CREATE_REFERRAL', 'REFERRAL',
-           $2, 'Success', $3
-         )`,
-        [
-          req.user!.user_id,
-          String(referral.referral_id),
-          isMockMode()
-        ]
-      );
+      await writeReferralAudit(client, req.user!.user_id, "CREATE_REFERRAL", referral.referral_id, isMockMode());
 
       await client.query("COMMIT");
 
@@ -3049,6 +3069,9 @@ router.get(
             sp.specialty_name,
             r.status,
             r.rejection_reason,
+            r.priority,
+            r.doctor_id,
+            d.doctor_name,
             r.created_at,
             r.updated_at,
             CASE
@@ -3068,18 +3091,19 @@ router.get(
               receiver.facility_id
          LEFT JOIN sehatlink.specialty sp
            ON r.specialty_id = sp.specialty_id
-         WHERE r.is_mock = true
-           AND u.is_mock = true
+         LEFT JOIN sehatlink.doctor d ON d.doctor_id = r.doctor_id AND d.facility_id = r.receiving_facility_id
+         WHERE r.is_mock = $2
+           AND u.is_mock = $2
            AND u.is_active = true
            AND (
              r.sending_facility_id = $1
              OR (
-               r.receiving_facility_id = $1
-               AND r.status <> 'Created'
+             r.receiving_facility_id = $1
+             AND r.status NOT IN ('Created','Draft')
              )
            )
          ORDER BY r.created_at DESC`,
-        [req.staff!.facility_id,isMockMode()]
+        [req.staff!.facility_id, isMockMode()]
       );
 
       res.json({
@@ -3100,26 +3124,11 @@ router.get(
 // Update referral status
 
 const statusSchema = z.object({
-  status: z.enum([
-    "Submitted",
-    "Received",
-    "Under Review",
-    "Accepted",
-    "Rejected"
-  ]),
+  status: z.enum(referralStatusValues().filter(status => status !== "Created" && status !== "Draft") as ["Submitted", ...("Submitted" | "Received" | "Under Review" | "Accepted" | "Rejected" | "Completed")[]]),
   remarks: z.string().trim().max(1000).optional(),
   rejection_reason: z.string().trim().min(3)
     .max(1000).optional()
 }).strict();
-
-const transitions: Record<string, string[]> = {
-  "Created": ["Submitted"],
-  "Submitted": ["Received"],
-  "Received": ["Under Review"],
-  "Under Review": ["Accepted", "Rejected"],
-  "Accepted": [],
-  "Rejected": []
-};
 
 router.patch(
   "/referrals/:id/status",
@@ -3172,7 +3181,7 @@ router.patch(
              sending_facility_id = $2
              OR (
                receiving_facility_id = $2
-               AND status <> 'Created'
+               AND status NOT IN ('Created','Draft')
              )
            )
          FOR UPDATE`,
@@ -3191,30 +3200,15 @@ router.patch(
 
       const referral = result.rows[0];
 
-      const allowed =
-        transitions[referral.status] ?? [];
-
-      if (!allowed.includes(data.status)) {
+      const party = referralFacilityRole(staff.facility_id, referral.sending_facility_id, referral.receiving_facility_id, referral.status);
+      if (!party) { await client.query("ROLLBACK"); res.status(403).json({ success: false, message: "Hospital cannot perform this action" }); return; }
+      const transitionError = validateReferralTransition(referral.status, data.status, party, data.rejection_reason);
+      if (transitionError) {
         await client.query("ROLLBACK");
 
-        res.status(409).json({
+        res.status(transitionError === "Hospital cannot perform this action" ? 403 : 409).json({
           success: false,
-          message: "Invalid status transition"
-        });
-        return;
-      }
-
-      const requiredFacility =
-        data.status === "Submitted"
-          ? referral.sending_facility_id
-          : referral.receiving_facility_id;
-
-      if (staff.facility_id !== requiredFacility) {
-        await client.query("ROLLBACK");
-
-        res.status(403).json({
-          success: false,
-          message: "Hospital cannot perform this action"
+          message: transitionError
         });
         return;
       }
@@ -3253,25 +3247,7 @@ router.patch(
         ]
       );
 
-      await client.query(
-        `INSERT INTO sehatlink.audit_log (
-            actor_user_id,
-            action,
-            entity_type,
-            entity_id,
-            outcome,
-            is_mock
-         )
-         VALUES (
-           $1, 'UPDATE_REFERRAL_STATUS',
-           'REFERRAL', $2, 'Success', $3
-         )`,
-        [
-          req.user!.user_id,
-          String(referralId),
-          isMockMode()
-        ]
-      );
+      await writeReferralAudit(client, req.user!.user_id, "UPDATE_REFERRAL_STATUS", referralId, isMockMode());
 
       await client.query("COMMIT");
 
@@ -3321,21 +3297,22 @@ router.get(
         `SELECT r.*, p.patient_id, u.full_name AS patient_name,
                 sender.facility_name AS sending_hospital,
                 receiver.facility_name AS receiving_hospital,
-                sp.specialty_name,
+                sp.specialty_name, d.doctor_name,
                 CASE WHEN r.sending_facility_id = $2 THEN 'Outgoing' ELSE 'Incoming' END AS referral_direction
          FROM sehatlink.referral r
          JOIN sehatlink.patient p ON p.patient_id = r.patient_id
-         JOIN sehatlink.app_user u ON u.user_id = p.user_id AND u.is_mock = true AND u.is_active = true
+         JOIN sehatlink.app_user u ON u.user_id = p.user_id AND u.is_mock = $3 AND u.is_active = true
          JOIN sehatlink.healthcare_facility sender ON sender.facility_id = r.sending_facility_id
          JOIN sehatlink.healthcare_facility receiver ON receiver.facility_id = r.receiving_facility_id
          LEFT JOIN sehatlink.specialty sp ON sp.specialty_id = r.specialty_id
+         LEFT JOIN sehatlink.doctor d ON d.doctor_id = r.doctor_id AND d.facility_id = r.receiving_facility_id
          WHERE r.referral_id = $1
            AND r.is_mock = $3
            AND (
              r.sending_facility_id = $2
              OR (
                r.receiving_facility_id = $2
-               AND r.status <> 'Created'
+           AND r.status NOT IN ('Created','Draft')
              )
            )`,
         [id, req.staff!.facility_id,isMockMode()]
@@ -3348,6 +3325,8 @@ router.get(
         });
         return;
       }
+
+      await writeReferralAudit(pool, req.user!.user_id, "VIEW_REFERRAL", id, isMockMode());
 
       res.json({
         success: true,
@@ -3410,7 +3389,7 @@ router.get(
              r.sending_facility_id = $2
              OR (
                r.receiving_facility_id = $2
-               AND r.status <> 'Created'
+               AND r.status NOT IN ('Created','Draft')
              )
            )
          ORDER BY h.changed_at, h.history_id`,
@@ -3420,6 +3399,8 @@ router.get(
           isMockMode()
         ]
       );
+
+      await writeReferralAudit(pool, req.user!.user_id, "VIEW_REFERRAL_HISTORY", referralId, isMockMode());
 
       res.json({
         success: true,
@@ -3435,6 +3416,105 @@ router.get(
     }
   }
 );
+
+const referralAttachmentUpload = (req: import("express").Request, res: Response, next: NextFunction) => {
+  raw({ type: ["application/pdf", "image/jpeg", "image/png"], limit: "10mb" })(req, res, (error: any) => {
+    if (error?.type === "entity.too.large") return void res.status(413).json({ success: false, message: "Attachment exceeds the 10 MB limit" });
+    if (error) return void res.status(400).json({ success: false, message: "Unable to read attachment" });
+    next();
+  });
+};
+
+const referralAttachmentName = z.string().trim().min(1).max(255).regex(/^[^\\/\x00-\x1f]+$/);
+
+router.post("/referrals/:id/attachments", authenticate, requireCsrf, requireHospitalStaff,
+  requireHospitalPermission("REFERRALS_CREATE", "REFERRALS_MANAGE"), referralAttachmentUpload,
+  async (req: HospitalRequest, res) => {
+    const id = Number(req.params.id);
+    const contentType = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+    const rawName = req.headers["x-file-name"];
+    let decodedName = "";
+    try { decodedName = typeof rawName === "string" ? decodeURIComponent(rawName) : ""; } catch { /* Invalid encoded filename is rejected below. */ }
+    const nameParsed = referralAttachmentName.safeParse(decodedName);
+    const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (!Number.isSafeInteger(id) || id < 1 || !nameParsed.success || !["application/pdf", "image/jpeg", "image/png"].includes(contentType)) {
+      res.status(400).json({ success: false, message: "Invalid attachment metadata or file type" }); return;
+    }
+    const validation = validateMedicalDocument({ buffer, contentType, originalName: nameParsed.data });
+    if (validation) { res.status(400).json({ success: false, message: validation }); return; }
+    let blobReference: string | undefined;
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const referral = await client.query(
+        `SELECT referral_id FROM sehatlink.referral WHERE referral_id=$1 AND is_mock=$3
+          AND status NOT IN ('Rejected','Completed')
+          AND (sending_facility_id=$2 OR (receiving_facility_id=$2 AND status NOT IN ('Draft','Created')))
+          FOR UPDATE`, [id, req.staff!.facility_id, isMockMode()],
+      );
+      if (!referral.rowCount) { await client.query("ROLLBACK"); res.status(404).json({ success: false, message: "Referral not found or unavailable" }); return; }
+      blobReference = await uploadMedicalDocument({ buffer, contentType, originalName: nameParsed.data });
+      const saved = await client.query(
+        `INSERT INTO sehatlink.referral_attachment(referral_id, blob_reference, original_file_name, content_type, byte_size, uploaded_by)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING attachment_id, original_file_name, content_type, byte_size, uploaded_by, created_at`,
+        [id, blobReference, nameParsed.data, contentType, buffer.length, req.staff!.staff_id],
+      );
+      await writeReferralAudit(client, req.user!.user_id, "UPLOAD_REFERRAL_ATTACHMENT", id, isMockMode());
+      await client.query("COMMIT");
+      res.status(201).json({ success: true, data: saved.rows[0] });
+    } catch {
+      await client.query("ROLLBACK").catch(() => undefined);
+      if (blobReference) await deleteMedicalDocument(blobReference).catch(() => undefined);
+      console.error("Referral attachment upload failed");
+      res.status(503).json({ success: false, message: "Unable to save referral attachment; confirm migration 004 is applied" });
+    } finally { client.release(); }
+  });
+
+router.get("/referrals/:id/attachments", authenticate, requireHospitalStaff,
+  requireHospitalPermission("REFERRALS_VIEW", "REFERRALS_MANAGE"), async (req: HospitalRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id < 1) { res.status(400).json({ success: false, message: "Invalid referral ID" }); return; }
+    try {
+      const result = await pool.query(
+        `SELECT a.attachment_id,a.original_file_name,a.content_type,a.byte_size,a.created_at,u.full_name AS uploaded_by_name
+         FROM sehatlink.referral_attachment a JOIN sehatlink.referral r ON r.referral_id=a.referral_id
+         LEFT JOIN sehatlink.hospital_staff hs ON hs.staff_id=a.uploaded_by LEFT JOIN sehatlink.app_user u ON u.user_id=hs.user_id
+         WHERE r.referral_id=$1 AND r.is_mock=$3 AND (r.sending_facility_id=$2 OR (r.receiving_facility_id=$2 AND r.status NOT IN ('Draft','Created')))
+         ORDER BY a.created_at,a.attachment_id`, [id, req.staff!.facility_id, isMockMode()],
+      );
+      await writeReferralAudit(pool, req.user!.user_id, "VIEW_REFERRAL_ATTACHMENTS", id, isMockMode());
+      res.json({ success: true, total: result.rowCount, data: result.rows });
+    } catch { res.status(503).json({ success: false, message: "Unable to load referral attachments; confirm migration 004 is applied" }); }
+  });
+
+router.get("/referrals/:id/attachments/:attachmentId/download", authenticate, requireHospitalStaff,
+  requireHospitalPermission("REFERRALS_VIEW", "REFERRALS_MANAGE"), async (req: HospitalRequest, res) => {
+    const id = Number(req.params.id), attachmentId = Number(req.params.attachmentId);
+    if (!Number.isSafeInteger(id) || id < 1 || !Number.isSafeInteger(attachmentId) || attachmentId < 1) { res.status(400).json({ success: false, message: "Invalid attachment" }); return; }
+    try {
+      const result = await pool.query(
+        `SELECT a.blob_reference,a.original_file_name,a.content_type FROM sehatlink.referral_attachment a
+         JOIN sehatlink.referral r ON r.referral_id=a.referral_id
+         WHERE a.attachment_id=$1 AND a.referral_id=$2 AND r.is_mock=$4
+           AND (r.sending_facility_id=$3 OR (r.receiving_facility_id=$3 AND r.status NOT IN ('Draft','Created')))`,
+        [attachmentId, id, req.staff!.facility_id, isMockMode()],
+      );
+      if (!result.rowCount) {
+        await writeReferralAudit(pool, req.user!.user_id, "DOWNLOAD_REFERRAL_ATTACHMENT", id, isMockMode(), "Denied", "Attachment unavailable to facility").catch(() => undefined);
+        res.status(404).json({ success: false, message: "Attachment not found" }); return;
+      }
+      const attachment = result.rows[0];
+      const file = await readMedicalDocument(attachment.blob_reference);
+      await writeReferralAudit(pool, req.user!.user_id, "DOWNLOAD_REFERRAL_ATTACHMENT", id, isMockMode());
+      const safeName = String(attachment.original_file_name).replace(/[^\x20-\x7e]/g, "_").replace(/[\r\n"\\]/g, "_");
+      const encodedName = encodeURIComponent(String(attachment.original_file_name)).replace(/['()*]/g, character => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
+      res.setHeader("Content-Type", file.contentType);
+      res.setHeader("Content-Disposition", `attachment; filename="${safeName}"; filename*=UTF-8''${encodedName}`);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Cache-Control", "no-store, private");
+      res.send(file.bytes);
+    } catch { res.status(503).json({ success: false, message: "Unable to retrieve attachment" }); }
+  });
 
 const accessRequestSchema=z.object({
   local_mrn:z.string().trim().min(1).max(100),
