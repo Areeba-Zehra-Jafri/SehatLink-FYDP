@@ -15,9 +15,30 @@ import {
   isMockMode,
   requireCsrf,
   csrfForCookieSessions,
-  AuthRequest
 } from "../middleware/auth.middleware";
-import { readPrivateBlob } from "../services/blob-storage";
+import {
+  deleteHospitalLogo,
+  readHospitalLogo,
+  readPrivateBlob,
+  safeBlobErrorCode,
+  uploadHospitalLogo,
+  validateLogoFile,
+} from "../services/blob-storage";
+import { emailOtpDeliveryMode } from "../services/email-delivery";
+import { hashToken, newOpaqueToken } from "../services/hospital-application";
+import { buildHospitalDashboard } from "../services/hospital-dashboard.service";
+import { isReportStale, operationalReportInputSchema, operationalStaleHours } from "../services/hospital-operations";
+import {
+  HOSPITAL_PERMISSIONS,
+  buildStaffInviteUrl,
+  loadStaffPermissions,
+  normalizePermissions,
+  permissionArraySchema,
+  requireHospitalPermission,
+  sendStaffInvitationEmail,
+  staffInvitationTtlHours,
+  type AuthorizedHospitalRequest,
+} from "../services/hospital-permissions";
 import { identityLookupDigest, normalizePakistaniCnic } from "../services/identity-crypto";
 
 const router = Router();
@@ -39,14 +60,9 @@ const medicalUploadMetadata = z.object({
   description: z.string().max(2000).optional(),
 }).strict();
 
-interface HospitalRequest extends AuthRequest {
-  staff?: {
-    staff_id: number;
-    facility_id: string;
-  };
-}
+type HospitalRequest = AuthorizedHospitalRequest;
 
-// Verify hospital staff authorization
+// Verify hospital staff authorization and load facility-scoped permissions
 
 async function requireHospitalStaff(
   req: HospitalRequest,
@@ -89,7 +105,14 @@ async function requireHospitalStaff(
       return;
     }
 
-    req.staff = result.rows[0];
+    const isAdmin = role === "HOSPITAL_ADMIN";
+    const permissions = await loadStaffPermissions(result.rows[0].staff_id, isAdmin);
+    req.staff = {
+      staff_id: result.rows[0].staff_id,
+      facility_id: result.rows[0].facility_id,
+      is_admin: isAdmin,
+      permissions,
+    };
     next();
 
   } catch {
@@ -114,7 +137,21 @@ const staffSchema = z.object({
   phone: z.string().trim().min(7).max(30),
   designation: z.string().trim().min(2).max(150),
   employee_code: z.string().trim().min(1).max(50),
+  department_id: z.number().int().positive().nullable().optional(),
+  permissions: permissionArraySchema.optional(),
   role: z.literal("HOSPITAL_STAFF"),
+}).strict();
+
+const staffUpdateSchema = z.object({
+  full_name: z.string().trim().min(2).max(150),
+  phone: z.string().trim().min(7).max(30),
+  designation: z.string().trim().min(2).max(150),
+  employee_code: z.string().trim().min(1).max(50),
+  department_id: z.number().int().positive().nullable().optional(),
+}).strict();
+
+const staffPermissionsUpdateSchema = z.object({
+  permissions: permissionArraySchema,
 }).strict();
 
 const staffStatusSchema = z.object({ is_active: z.boolean() }).strict();
@@ -123,17 +160,33 @@ const httpSourceUrl = z.union([
   z.string().trim().url().refine(value => ["http:", "https:"].includes(new URL(value).protocol), "Source URL must use HTTP or HTTPS"),
   z.literal(""),
 ]).nullable();
-const departmentCreateSchema = z.object({
-  department_name: z.string().trim().min(2).max(150),
-  description: z.string().trim().max(5000).optional(),
-  source_url: httpSourceUrl.optional(),
-}).strict();
+const departmentCreateSchema = z.union([
+  z.object({
+    department_id: z.coerce.number().int().positive(),
+    source_url: httpSourceUrl.optional(),
+  }).strict(),
+  z.object({
+    department_name: z.string().trim().min(2).max(150),
+    description: z.string().trim().max(5000).optional(),
+    source_url: httpSourceUrl.optional(),
+  }).strict(),
+]);
 const departmentUpdateSchema = z.object({
   department_name: z.string().trim().min(2).max(150),
   description: z.string().trim().max(5000),
   source_url: httpSourceUrl,
 }).strict();
-const serviceAddSchema = z.object({ service_id: z.coerce.number().int().positive() }).strict();
+const serviceAddSchema = z.union([
+  z.object({
+    service_id: z.coerce.number().int().positive(),
+    source_url: httpSourceUrl.optional(),
+  }).strict(),
+  z.object({
+    service_name: z.string().trim().min(2).max(150),
+    description: z.string().trim().max(5000).optional(),
+    source_url: httpSourceUrl.optional(),
+  }).strict(),
+]);
 const serviceUpdateSchema = z.object({
   description: z.string().trim().max(5000),
   source_url: httpSourceUrl,
@@ -154,91 +207,228 @@ router.get(
   requireHospitalStaff,
   async (req: HospitalRequest, res) => {
     try {
-      const result = await pool.query(
-        `SELECT
-            hs.staff_id,
-            u.full_name,
-            u.email,
-            hs.designation,
-            hs.facility_id,
-            f.facility_name,
-            hs.is_authorized
-         FROM sehatlink.hospital_staff hs
-         JOIN sehatlink.app_user u
-           ON hs.user_id = u.user_id
-         JOIN sehatlink.healthcare_facility f
-           ON hs.facility_id = f.facility_id
-         WHERE hs.staff_id = $1
-           AND hs.is_authorized = true
-           AND u.is_active = true
-           AND u.is_mock = $2`,
-        [req.staff!.staff_id,isMockMode()]
-      );
+      const result = await pool
+        .query(
+          `SELECT
+              hs.staff_id,
+              u.full_name,
+              u.email,
+              hs.designation,
+              hs.employee_code,
+              hs.department_id,
+              d.department_name,
+              hs.facility_id,
+              f.facility_name,
+              hs.is_authorized
+           FROM sehatlink.hospital_staff hs
+           JOIN sehatlink.app_user u
+             ON hs.user_id = u.user_id
+           JOIN sehatlink.healthcare_facility f
+             ON hs.facility_id = f.facility_id
+           LEFT JOIN sehatlink.department d
+             ON d.department_id = hs.department_id
+           WHERE hs.staff_id = $1
+             AND hs.is_authorized = true
+             AND u.is_active = true
+             AND u.is_mock = $2`,
+          [req.staff!.staff_id, isMockMode()],
+        )
+        .catch(async (err: any) => {
+          if (err?.code !== "42703") throw err;
+          return pool.query(
+            `SELECT hs.staff_id, u.full_name, u.email, hs.designation, hs.employee_code,
+                    hs.facility_id, f.facility_name, hs.is_authorized
+             FROM sehatlink.hospital_staff hs
+             JOIN sehatlink.app_user u ON hs.user_id = u.user_id
+             JOIN sehatlink.healthcare_facility f ON hs.facility_id = f.facility_id
+             WHERE hs.staff_id = $1 AND hs.is_authorized = true AND u.is_active = true AND u.is_mock = $2`,
+            [req.staff!.staff_id, isMockMode()],
+          );
+        });
 
       if (result.rows.length !== 1) {
         res.status(403).json({
           success: false,
-          message: "Staff access unavailable"
+          message: "Staff access unavailable",
         });
         return;
       }
 
       res.json({
         success: true,
-        data: result.rows[0]
+        data: {
+          ...result.rows[0],
+          permissions: req.staff!.permissions,
+        },
       });
-
     } catch {
       res.status(500).json({
         success: false,
-        message: "Unable to fetch staff profile"
+        message: "Unable to fetch staff profile",
       });
     }
-  }
+  },
 );
 
-// Staff administration is restricted to the authenticated admin's own facility.
-router.get("/staff", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
+router.get("/dashboard", authenticate, requireHospitalStaff, async (req: HospitalRequest, res) => {
   try {
-    const result = await pool.query(
-      `SELECT hs.staff_id, u.user_id, u.full_name, u.email, u.phone,
-              hs.designation, hs.employee_code, hs.is_authorized,
-              u.is_active, r.role_name, hs.created_at
-       FROM sehatlink.hospital_staff hs
-       JOIN sehatlink.app_user u ON u.user_id = hs.user_id
-       JOIN sehatlink.role r ON r.role_id = u.role_id
-       WHERE hs.facility_id = $1 AND u.is_mock = true
-       ORDER BY u.full_name, hs.staff_id`,
-      [req.staff!.facility_id]
-    );
-    res.json({ success: true, total: result.rowCount, data: result.rows });
+    const dashboard = await buildHospitalDashboard(req.staff!.facility_id);
+    if (!dashboard) {
+      res.status(404).json({ success: false, message: "Hospital facility not found" });
+      return;
+    }
+    res.json({ success: true, data: dashboard });
+  } catch {
+    res.status(500).json({ success: false, message: "Unable to load hospital dashboard" });
+  }
+});
+
+// Staff viewing requires STAFF_VIEW (or HOSPITAL_ADMIN); mutations require HOSPITAL_ADMIN.
+router.get("/staff/permissions-catalog", authenticate, requireHospitalStaff, requireHospitalPermission("STAFF_VIEW"), (_req, res) => {
+  res.json({ success: true, data: [...HOSPITAL_PERMISSIONS] });
+});
+
+router.get("/staff", authenticate, requireHospitalStaff, requireHospitalPermission("STAFF_VIEW"), async (req: HospitalRequest, res) => {
+  try {
+    const result = await pool
+      .query(
+        `SELECT hs.staff_id, u.user_id, u.full_name, u.email, u.phone,
+                hs.designation, hs.employee_code, hs.department_id, d.department_name,
+                hs.is_authorized, u.is_active, r.role_name, hs.created_at,
+                COALESCE(
+                  (SELECT array_agg(sp.permission_key ORDER BY sp.permission_key)
+                   FROM sehatlink.hospital_staff_permission sp
+                   WHERE sp.staff_id = hs.staff_id),
+                  ARRAY[]::varchar[]
+                ) AS permissions,
+                inv.expires_at AS invitation_expires_at,
+                inv.consumed_at AS invitation_consumed_at,
+                CASE
+                  WHEN UPPER(r.role_name) = 'HOSPITAL_ADMIN' THEN CASE WHEN u.is_active THEN 'Active' ELSE 'Inactive' END
+                  WHEN u.is_active THEN 'Active'
+                  WHEN inv.invitation_id IS NOT NULL AND inv.consumed_at IS NULL AND inv.expires_at > NOW() THEN 'Pending Activation'
+                  WHEN inv.invitation_id IS NOT NULL AND inv.consumed_at IS NULL AND inv.expires_at <= NOW() THEN 'Invitation Expired'
+                  ELSE 'Inactive'
+                END AS account_state
+         FROM sehatlink.hospital_staff hs
+         JOIN sehatlink.app_user u ON u.user_id = hs.user_id
+         JOIN sehatlink.role r ON r.role_id = u.role_id
+         LEFT JOIN sehatlink.department d ON d.department_id = hs.department_id
+         LEFT JOIN LATERAL (
+           SELECT i.invitation_id, i.expires_at, i.consumed_at
+           FROM sehatlink.hospital_staff_invitation i
+           WHERE i.staff_id = hs.staff_id AND i.revoked_at IS NULL
+           ORDER BY i.created_at DESC LIMIT 1
+         ) inv ON true
+         WHERE hs.facility_id = $1 AND u.is_mock = $2
+         ORDER BY UPPER(r.role_name) = 'HOSPITAL_ADMIN' DESC, u.full_name, hs.staff_id`,
+        [req.staff!.facility_id, isMockMode()],
+      )
+      .catch(async (err: any) => {
+        if (err?.code !== "42P01" && err?.code !== "42703") throw err;
+        return pool.query(
+          `SELECT hs.staff_id, u.user_id, u.full_name, u.email, u.phone,
+                  hs.designation, hs.employee_code, hs.is_authorized,
+                  u.is_active, r.role_name, hs.created_at
+           FROM sehatlink.hospital_staff hs
+           JOIN sehatlink.app_user u ON u.user_id = hs.user_id
+           JOIN sehatlink.role r ON r.role_id = u.role_id
+           WHERE hs.facility_id = $1 AND u.is_mock = $2
+           ORDER BY u.full_name, hs.staff_id`,
+          [req.staff!.facility_id, isMockMode()],
+        );
+      });
+
+    const rows = result.rows.map(row => ({
+      ...row,
+      permissions:
+        String(row.role_name || "").toUpperCase() === "HOSPITAL_ADMIN"
+          ? [...HOSPITAL_PERMISSIONS]
+          : Array.isArray(row.permissions)
+            ? row.permissions
+            : [],
+      account_state: row.account_state ?? (row.is_active ? "Active" : "Inactive"),
+    }));
+    res.json({ success: true, total: rows.length, data: rows });
   } catch {
     res.status(500).json({ success: false, message: "Unable to fetch hospital staff" });
   }
 });
 
-router.get("/staff/:id", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
+router.get("/staff/:id", authenticate, requireHospitalStaff, requireHospitalPermission("STAFF_VIEW"), async (req: HospitalRequest, res) => {
   const staffId = Number(req.params.id);
   if (!Number.isSafeInteger(staffId) || staffId <= 0) {
     res.status(400).json({ success: false, message: "Invalid staff ID" });
     return;
   }
   try {
-    const result = await pool.query(
-      `SELECT hs.staff_id, u.user_id, u.full_name, u.email, u.phone,
-              hs.designation, hs.employee_code, hs.is_authorized,
-              u.is_active, r.role_name, hs.created_at
-       FROM sehatlink.hospital_staff hs
-       JOIN sehatlink.app_user u ON u.user_id = hs.user_id
-       JOIN sehatlink.role r ON r.role_id = u.role_id
-       WHERE hs.staff_id = $1 AND hs.facility_id = $2 AND u.is_mock = true`,
-      [staffId, req.staff!.facility_id]
-    );
+    const result = await pool
+      .query(
+        `SELECT hs.staff_id, u.user_id, u.full_name, u.email, u.phone,
+                hs.designation, hs.employee_code, hs.department_id, d.department_name,
+                hs.is_authorized, u.is_active, r.role_name, hs.created_at,
+                inv.expires_at AS invitation_expires_at,
+                CASE
+                  WHEN UPPER(r.role_name) = 'HOSPITAL_ADMIN' THEN CASE WHEN u.is_active THEN 'Active' ELSE 'Inactive' END
+                  WHEN u.is_active THEN 'Active'
+                  WHEN inv.invitation_id IS NOT NULL AND inv.consumed_at IS NULL AND inv.expires_at > NOW() THEN 'Pending Activation'
+                  WHEN inv.invitation_id IS NOT NULL AND inv.consumed_at IS NULL AND inv.expires_at <= NOW() THEN 'Invitation Expired'
+                  ELSE 'Inactive'
+                END AS account_state
+         FROM sehatlink.hospital_staff hs
+         JOIN sehatlink.app_user u ON u.user_id = hs.user_id
+         JOIN sehatlink.role r ON r.role_id = u.role_id
+         LEFT JOIN sehatlink.department d ON d.department_id = hs.department_id
+         LEFT JOIN LATERAL (
+           SELECT i.invitation_id, i.expires_at, i.consumed_at
+           FROM sehatlink.hospital_staff_invitation i
+           WHERE i.staff_id = hs.staff_id AND i.revoked_at IS NULL
+           ORDER BY i.created_at DESC LIMIT 1
+         ) inv ON true
+         WHERE hs.staff_id = $1 AND hs.facility_id = $2 AND u.is_mock = $3`,
+        [staffId, req.staff!.facility_id, isMockMode()],
+      )
+      .catch(async (err: any) => {
+        if (err?.code !== "42P01" && err?.code !== "42703") throw err;
+        return pool.query(
+          `SELECT hs.staff_id, u.user_id, u.full_name, u.email, u.phone,
+                  hs.designation, hs.employee_code, hs.is_authorized,
+                  u.is_active, r.role_name, hs.created_at
+           FROM sehatlink.hospital_staff hs
+           JOIN sehatlink.app_user u ON u.user_id = hs.user_id
+           JOIN sehatlink.role r ON r.role_id = u.role_id
+           WHERE hs.staff_id = $1 AND hs.facility_id = $2 AND u.is_mock = $3`,
+          [staffId, req.staff!.facility_id, isMockMode()],
+        );
+      });
+
     if (result.rows.length !== 1) {
       res.status(404).json({ success: false, message: "Staff member not found" });
       return;
     }
-    res.json({ success: true, data: result.rows[0] });
+    const person = result.rows[0];
+    const isPersonAdmin = String(person.role_name || "").toUpperCase() === "HOSPITAL_ADMIN";
+    const [permissions, activity] = await Promise.all([
+      loadStaffPermissions(staffId, isPersonAdmin),
+      pool.query(
+        `SELECT audit_id, action, entity_type, entity_id, outcome, description, created_at
+         FROM sehatlink.audit_log
+         WHERE is_mock = $3
+           AND (actor_user_id = $1 OR (entity_type = 'HOSPITAL_STAFF' AND entity_id = $2))
+         ORDER BY created_at DESC, audit_id DESC
+         LIMIT 15`,
+        [person.user_id, String(staffId), isMockMode()],
+      ),
+    ]);
+    res.json({
+      success: true,
+      data: {
+        ...person,
+        account_state: person.account_state ?? (person.is_active ? "Active" : "Inactive"),
+        permissions,
+        recent_activity: activity.rows,
+      },
+    });
   } catch {
     res.status(500).json({ success: false, message: "Unable to fetch staff details" });
   }
@@ -254,69 +444,353 @@ router.post("/staff", authenticate, requireHospitalStaff, requireHospitalAdmin, 
   const data = parsed.data;
   const email = data.email.toLowerCase();
   const employeeCode = data.employee_code.trim();
+  const permissions = normalizePermissions(data.permissions ?? ["REFERRALS_VIEW", "OPERATIONS_VIEW"]);
+  const placeholderHash = await bcrypt.hash(randomBytes(32).toString("base64url"), 12);
+  const inviteToken = newOpaqueToken();
+  const expiresAt = new Date(Date.now() + staffInvitationTtlHours() * 3600 * 1000);
+
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`staff-email:${email}`]);
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`staff-code:${req.staff!.facility_id}:${employeeCode.toUpperCase()}`]);
 
-    const duplicateEmail = await client.query(
-      `SELECT 1 FROM sehatlink.app_user WHERE LOWER(email) = $1`, [email]
-    );
+    const duplicateEmail = await client.query(`SELECT 1 FROM sehatlink.app_user WHERE LOWER(email) = $1`, [email]);
     if (duplicateEmail.rowCount) {
       await client.query("ROLLBACK");
       res.status(409).json({ success: false, message: "An account with this email already exists" });
       return;
     }
     const duplicateCode = await client.query(
-      `SELECT 1 FROM sehatlink.hospital_staff
-       WHERE facility_id = $1 AND UPPER(employee_code) = UPPER($2)`,
-      [req.staff!.facility_id, employeeCode]
+      `SELECT 1 FROM sehatlink.hospital_staff WHERE facility_id = $1 AND UPPER(employee_code) = UPPER($2)`,
+      [req.staff!.facility_id, employeeCode],
     );
     if (duplicateCode.rowCount) {
       await client.query("ROLLBACK");
       res.status(409).json({ success: false, message: "This employee code is already used at your hospital" });
       return;
     }
+    let departmentName: string | null = null;
+    if (data.department_id != null) {
+      const dept = await client.query(
+        `SELECT d.department_name FROM sehatlink.facility_department fd
+         JOIN sehatlink.department d ON d.department_id = fd.department_id
+         WHERE fd.facility_id = $1 AND fd.department_id = $2`,
+        [req.staff!.facility_id, data.department_id],
+      );
+      if (!dept.rowCount) {
+        await client.query("ROLLBACK");
+        res.status(400).json({ success: false, message: "Selected department is not associated with your hospital" });
+        return;
+      }
+      departmentName = dept.rows[0].department_name;
+    }
 
-    const role = await client.query(
-      `SELECT role_id FROM sehatlink.role WHERE UPPER(role_name) = 'HOSPITAL_STAFF'`
-    );
+    const [role, facility] = await Promise.all([
+      client.query(`SELECT role_id FROM sehatlink.role WHERE UPPER(role_name) = 'HOSPITAL_STAFF'`),
+      client.query(`SELECT facility_name FROM sehatlink.healthcare_facility WHERE facility_id = $1`, [req.staff!.facility_id]),
+    ]);
     if (role.rows.length !== 1) throw new Error("Hospital staff role is not configured");
 
-    const initialPassword = randomBytes(24).toString("base64url");
-    const passwordHash = await bcrypt.hash(initialPassword, 12);
+    // Account starts inactive until the invited staff member completes single-use invitation activation.
     const created = await client.query(
       `INSERT INTO sehatlink.app_user
          (role_id, full_name, email, phone, password_hash, is_active, is_mock)
-       VALUES ($1, $2, $3, $4, $5, true, true)
+       VALUES ($1, $2, $3, $4, $5, false, $6)
        RETURNING user_id, full_name, email, phone, is_active, created_at`,
-      [role.rows[0].role_id, data.full_name, email, data.phone, passwordHash]
+      [role.rows[0].role_id, data.full_name, email, data.phone, placeholderHash, isMockMode()],
     );
     const user = created.rows[0];
     const staff = await client.query(
       `INSERT INTO sehatlink.hospital_staff
-         (user_id, facility_id, designation, employee_code, is_authorized)
-       VALUES ($1, $2, $3, $4, true)
-       RETURNING staff_id, designation, employee_code, is_authorized, created_at`,
-      [user.user_id, req.staff!.facility_id, data.designation, employeeCode]
+         (user_id, facility_id, designation, employee_code, department_id, is_authorized)
+       VALUES ($1, $2, $3, $4, $5, true)
+       RETURNING staff_id, designation, employee_code, department_id, is_authorized, created_at`,
+      [user.user_id, req.staff!.facility_id, data.designation, employeeCode, data.department_id ?? null],
     );
+    const staffId = staff.rows[0].staff_id as number;
+
+    for (const perm of permissions) {
+      await client.query(
+        `INSERT INTO sehatlink.hospital_staff_permission (staff_id, permission_key, granted_by)
+         VALUES ($1, $2, $3)`,
+        [staffId, perm, req.user!.user_id],
+      );
+    }
+
+    await client.query(
+      `INSERT INTO sehatlink.hospital_staff_invitation
+         (staff_id, facility_id, token_hash, invited_email, issued_by, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [staffId, req.staff!.facility_id, hashToken(inviteToken), email, req.user!.user_id, expiresAt],
+    );
+
     await client.query(
       `INSERT INTO sehatlink.audit_log
-         (actor_user_id, action, entity_type, entity_id, outcome, is_mock)
-       VALUES ($1, 'CREATE_HOSPITAL_STAFF', 'HOSPITAL_STAFF', $2, 'Success', true)`,
-      [req.user!.user_id, String(staff.rows[0].staff_id)]
+         (actor_user_id, action, entity_type, entity_id, outcome, description, is_mock)
+       VALUES ($1, 'CREATE_HOSPITAL_STAFF', 'HOSPITAL_STAFF', $2, 'Success', $3, $4)`,
+      [req.user!.user_id, String(staffId), `permissions:${permissions.join(",") || "none"}`, isMockMode()],
     );
     await client.query("COMMIT");
+
+    const inviteUrl = buildStaffInviteUrl(inviteToken);
+    const delivery = await sendStaffInvitationEmail({
+      to: email,
+      staffName: data.full_name,
+      facilityName: facility.rows[0]?.facility_name || "Your hospital",
+      designation: data.designation,
+      inviteUrl,
+      expiresAt,
+    });
+
     res.status(201).json({
       success: true,
-      message: "Staff account created. Share the initial password securely; it is shown only once.",
-      data: { ...staff.rows[0], ...user, role_name: "HOSPITAL_STAFF", initial_password: initialPassword },
+      message: delivery.sent
+        ? "Staff account created and a single-use activation invitation has been emailed."
+        : "Staff account created with a single-use activation invitation.",
+      invitation_email_sent: delivery.sent,
+      expires_at: expiresAt.toISOString(),
+      ...(emailOtpDeliveryMode() === "development" ? { development_invitation_url: inviteUrl } : {}),
+      data: {
+        ...staff.rows[0],
+        ...user,
+        department_name: departmentName,
+        role_name: "HOSPITAL_STAFF",
+        account_state: "Pending Activation",
+        invitation_expires_at: expiresAt.toISOString(),
+        permissions,
+      },
     });
-  } catch {
+  } catch (error: any) {
     await client.query("ROLLBACK").catch(() => undefined);
-    console.error("Hospital staff creation failed");
+    if (error?.code === "42P01" || error?.code === "42703") {
+      res.status(503).json({
+        success: false,
+        message: "Staff invitations and permissions require migration 003_hospital_administration_ops.sql.",
+      });
+      return;
+    }
+    console.error("Hospital staff creation failed", error?.code || "unknown");
     res.status(500).json({ success: false, message: "Unable to create staff account" });
+  } finally {
+    client.release();
+  }
+});
+
+router.patch("/staff/:id", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
+  const staffId = Number(req.params.id);
+  const parsed = staffUpdateSchema.safeParse(req.body);
+  if (!Number.isSafeInteger(staffId) || staffId <= 0 || !parsed.success) {
+    res.status(400).json({ success: false, message: "Invalid staff details", errors: parsed.success ? undefined : parsed.error.issues });
+    return;
+  }
+  const data = parsed.data;
+  const employeeCode = data.employee_code.trim();
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const target = await client.query(
+      `SELECT hs.staff_id, u.user_id, r.role_name
+       FROM sehatlink.hospital_staff hs
+       JOIN sehatlink.app_user u ON u.user_id = hs.user_id
+       JOIN sehatlink.role r ON r.role_id = u.role_id
+       WHERE hs.staff_id = $1 AND hs.facility_id = $2 AND u.is_mock = $3
+       FOR UPDATE OF hs, u`,
+      [staffId, req.staff!.facility_id, isMockMode()],
+    );
+    if (target.rows.length !== 1) {
+      await client.query("ROLLBACK");
+      res.status(404).json({ success: false, message: "Staff member not found" });
+      return;
+    }
+    const duplicateCode = await client.query(
+      `SELECT 1 FROM sehatlink.hospital_staff
+       WHERE facility_id = $1 AND UPPER(employee_code) = UPPER($2) AND staff_id <> $3`,
+      [req.staff!.facility_id, employeeCode, staffId],
+    );
+    if (duplicateCode.rowCount) {
+      await client.query("ROLLBACK");
+      res.status(409).json({ success: false, message: "This employee code is already used at your hospital" });
+      return;
+    }
+    let departmentName: string | null = null;
+    if (data.department_id != null) {
+      const dept = await client.query(
+        `SELECT d.department_name FROM sehatlink.facility_department fd
+         JOIN sehatlink.department d ON d.department_id = fd.department_id
+         WHERE fd.facility_id = $1 AND fd.department_id = $2`,
+        [req.staff!.facility_id, data.department_id],
+      );
+      if (!dept.rowCount) {
+        await client.query("ROLLBACK");
+        res.status(400).json({ success: false, message: "Selected department is not associated with your hospital" });
+        return;
+      }
+      departmentName = dept.rows[0].department_name;
+    }
+    await client.query(
+      `UPDATE sehatlink.app_user SET full_name = $1, phone = $2, updated_at = NOW() WHERE user_id = $3`,
+      [data.full_name, data.phone, target.rows[0].user_id],
+    );
+    await client.query(
+      `UPDATE sehatlink.hospital_staff SET designation = $1, employee_code = $2, department_id = $3 WHERE staff_id = $4`,
+      [data.designation, employeeCode, data.department_id ?? null, staffId],
+    );
+    await client.query(
+      `INSERT INTO sehatlink.audit_log (actor_user_id, action, entity_type, entity_id, outcome, is_mock)
+       VALUES ($1, 'UPDATE_HOSPITAL_STAFF', 'HOSPITAL_STAFF', $2, 'Success', $3)`,
+      [req.user!.user_id, String(staffId), isMockMode()],
+    );
+    await client.query("COMMIT");
+    res.json({
+      success: true,
+      data: {
+        staff_id: staffId,
+        full_name: data.full_name,
+        phone: data.phone,
+        designation: data.designation,
+        employee_code: employeeCode,
+        department_id: data.department_id ?? null,
+        department_name: departmentName,
+      },
+    });
+  } catch (error: any) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    if (error?.code === "42703") {
+      res.status(503).json({ success: false, message: "Apply migration 003_hospital_administration_ops.sql to edit department assignments." });
+      return;
+    }
+    res.status(500).json({ success: false, message: "Unable to update staff details" });
+  } finally {
+    client.release();
+  }
+});
+
+router.put("/staff/:id/permissions", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
+  const staffId = Number(req.params.id);
+  const parsed = staffPermissionsUpdateSchema.safeParse(req.body);
+  if (!Number.isSafeInteger(staffId) || staffId <= 0 || !parsed.success) {
+    res.status(400).json({ success: false, message: "Invalid permissions request" });
+    return;
+  }
+  const permissions = normalizePermissions(parsed.data.permissions);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const target = await client.query(
+      `SELECT hs.staff_id, u.user_id, r.role_name
+       FROM sehatlink.hospital_staff hs
+       JOIN sehatlink.app_user u ON u.user_id = hs.user_id
+       JOIN sehatlink.role r ON r.role_id = u.role_id
+       WHERE hs.staff_id = $1 AND hs.facility_id = $2 AND u.is_mock = $3
+       FOR UPDATE OF hs`,
+      [staffId, req.staff!.facility_id, isMockMode()],
+    );
+    if (target.rows.length !== 1) {
+      await client.query("ROLLBACK");
+      res.status(404).json({ success: false, message: "Staff member not found" });
+      return;
+    }
+    if (String(target.rows[0].role_name || "").toUpperCase() !== "HOSPITAL_STAFF") {
+      await client.query("ROLLBACK");
+      res.status(400).json({ success: false, message: "Hospital administrator accounts retain full facility authority" });
+      return;
+    }
+    await client.query(`DELETE FROM sehatlink.hospital_staff_permission WHERE staff_id = $1`, [staffId]);
+    for (const perm of permissions) {
+      await client.query(
+        `INSERT INTO sehatlink.hospital_staff_permission (staff_id, permission_key, granted_by)
+         VALUES ($1, $2, $3)`,
+        [staffId, perm, req.user!.user_id],
+      );
+    }
+    await client.query(
+      `INSERT INTO sehatlink.audit_log (actor_user_id, action, entity_type, entity_id, outcome, description, is_mock)
+       VALUES ($1, 'UPDATE_HOSPITAL_STAFF_PERMISSIONS', 'HOSPITAL_STAFF', $2, 'Success', $3, $4)`,
+      [req.user!.user_id, String(staffId), `permissions:${permissions.join(",") || "none"}`, isMockMode()],
+    );
+    await client.query("COMMIT");
+    res.json({ success: true, data: { staff_id: staffId, permissions } });
+  } catch (error: any) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    if (error?.code === "42P01") {
+      res.status(503).json({ success: false, message: "Apply migration 003_hospital_administration_ops.sql first." });
+      return;
+    }
+    res.status(500).json({ success: false, message: "Unable to update staff permissions" });
+  } finally {
+    client.release();
+  }
+});
+
+router.post("/staff/:id/invitation", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
+  const staffId = Number(req.params.id);
+  if (!Number.isSafeInteger(staffId) || staffId <= 0) {
+    res.status(400).json({ success: false, message: "Invalid staff ID" });
+    return;
+  }
+  const inviteToken = newOpaqueToken();
+  const expiresAt = new Date(Date.now() + staffInvitationTtlHours() * 3600 * 1000);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const target = await client.query(
+      `SELECT hs.staff_id, hs.designation, u.user_id, u.full_name, u.email, r.role_name, f.facility_name
+       FROM sehatlink.hospital_staff hs
+       JOIN sehatlink.app_user u ON u.user_id = hs.user_id
+       JOIN sehatlink.role r ON r.role_id = u.role_id
+       JOIN sehatlink.healthcare_facility f ON f.facility_id = hs.facility_id
+       WHERE hs.staff_id = $1 AND hs.facility_id = $2 AND u.is_mock = $3
+         AND UPPER(r.role_name) = 'HOSPITAL_STAFF'
+       FOR UPDATE OF hs`,
+      [staffId, req.staff!.facility_id, isMockMode()],
+    );
+    if (target.rows.length !== 1) {
+      await client.query("ROLLBACK");
+      res.status(404).json({ success: false, message: "Staff member not found" });
+      return;
+    }
+    const person = target.rows[0];
+    await client.query(
+      `UPDATE sehatlink.hospital_staff_invitation SET revoked_at = NOW()
+       WHERE staff_id = $1 AND consumed_at IS NULL AND revoked_at IS NULL`,
+      [staffId],
+    );
+    await client.query(
+      `INSERT INTO sehatlink.hospital_staff_invitation
+         (staff_id, facility_id, token_hash, invited_email, issued_by, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [staffId, req.staff!.facility_id, hashToken(inviteToken), person.email, req.user!.user_id, expiresAt],
+    );
+    await client.query(
+      `INSERT INTO sehatlink.audit_log (actor_user_id, action, entity_type, entity_id, outcome, is_mock)
+       VALUES ($1, 'ISSUE_HOSPITAL_STAFF_INVITATION', 'HOSPITAL_STAFF', $2, 'Success', $3)`,
+      [req.user!.user_id, String(staffId), isMockMode()],
+    );
+    await client.query("COMMIT");
+
+    const inviteUrl = buildStaffInviteUrl(inviteToken);
+    const delivery = await sendStaffInvitationEmail({
+      to: person.email,
+      staffName: person.full_name,
+      facilityName: person.facility_name,
+      designation: person.designation || "Hospital Staff",
+      inviteUrl,
+      expiresAt,
+    });
+    res.json({
+      success: true,
+      invitation_email_sent: delivery.sent,
+      expires_at: expiresAt.toISOString(),
+      ...(emailOtpDeliveryMode() === "development" ? { development_invitation_url: inviteUrl } : {}),
+    });
+  } catch (error: any) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    if (error?.code === "42P01") {
+      res.status(503).json({ success: false, message: "Apply migration 003_hospital_administration_ops.sql first." });
+      return;
+    }
+    res.status(500).json({ success: false, message: "Unable to issue staff invitation" });
   } finally {
     client.release();
   }
@@ -338,9 +812,9 @@ router.patch("/staff/:id/status", authenticate, requireHospitalStaff, requireHos
        JOIN sehatlink.app_user u ON u.user_id = hs.user_id
        JOIN sehatlink.role r ON r.role_id = u.role_id
        WHERE hs.staff_id = $1 AND hs.facility_id = $2
-         AND u.is_mock = true AND UPPER(r.role_name) = 'HOSPITAL_STAFF'
+         AND u.is_mock = $3 AND UPPER(r.role_name) = 'HOSPITAL_STAFF'
        FOR UPDATE OF u`,
-      [staffId, req.staff!.facility_id]
+      [staffId, req.staff!.facility_id, isMockMode()],
     );
     if (target.rows.length !== 1) {
       await client.query("ROLLBACK");
@@ -352,16 +826,33 @@ router.patch("/staff/:id/status", authenticate, requireHospitalStaff, requireHos
       res.status(400).json({ success: false, message: "You cannot change your own account status here" });
       return;
     }
+    const targetUserId = target.rows[0].user_id as number;
     const updated = await client.query(
       `UPDATE sehatlink.app_user SET is_active = $1, updated_at = NOW()
        WHERE user_id = $2 RETURNING user_id, is_active`,
-      [parsed.data.is_active, target.rows[0].user_id]
+      [parsed.data.is_active, targetUserId],
     );
+    if (!parsed.data.is_active) {
+      // Immediately invalidate all active sessions and any unconsumed staff invitations.
+      await client.query(
+        `UPDATE sehatlink.auth_session SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`,
+        [targetUserId],
+      );
+      await client
+        .query(
+          `UPDATE sehatlink.hospital_staff_invitation SET revoked_at = NOW()
+           WHERE staff_id = $1 AND consumed_at IS NULL AND revoked_at IS NULL`,
+          [staffId],
+        )
+        .catch((err: any) => {
+          if (err?.code !== "42P01") throw err;
+        });
+    }
     await client.query(
       `INSERT INTO sehatlink.audit_log
          (actor_user_id, action, entity_type, entity_id, outcome, is_mock)
-       VALUES ($1, $2, 'HOSPITAL_STAFF', $3, 'Success', true)`,
-      [req.user!.user_id, parsed.data.is_active ? "ACTIVATE_HOSPITAL_STAFF" : "DEACTIVATE_HOSPITAL_STAFF", String(staffId)]
+       VALUES ($1, $2, 'HOSPITAL_STAFF', $3, 'Success', $4)`,
+      [req.user!.user_id, parsed.data.is_active ? "ACTIVATE_HOSPITAL_STAFF" : "DEACTIVATE_HOSPITAL_STAFF", String(staffId), isMockMode()],
     );
     await client.query("COMMIT");
     res.json({ success: true, data: updated.rows[0] });
@@ -376,23 +867,57 @@ router.patch("/staff/:id/status", authenticate, requireHospitalStaff, requireHos
 
 // Department catalog rows are shared, while their facility association and
 // source URL belong to a single hospital. Editing shared catalog text is blocked.
-router.get("/departments", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
-  try {
-    const result = await pool.query(
-      `SELECT d.department_id, d.department_name, d.description,
-              fd.verification_status, fd.source_url, fd.is_mock,
-              fd.is_mock AS can_manage
-       FROM sehatlink.facility_department fd
-       JOIN sehatlink.department d ON d.department_id = fd.department_id
-       WHERE fd.facility_id = $1
-       ORDER BY d.department_name`,
-      [req.staff!.facility_id]
-    );
-    res.json({ success: true, total: result.rowCount, data: result.rows });
-  } catch {
-    res.status(500).json({ success: false, message: "Unable to fetch hospital departments" });
-  }
-});
+router.get(
+  "/departments",
+  authenticate,
+  requireHospitalStaff,
+  requireHospitalPermission("DEPARTMENTS_VIEW", "STAFF_VIEW", "PROFILE_VIEW"),
+  async (req: HospitalRequest, res) => {
+    try {
+      const result = await pool.query(
+        `SELECT d.department_id, d.department_name, d.description,
+                fd.verification_status, fd.source_url, fd.is_mock,
+                fd.is_mock AS can_manage,
+                EXISTS (
+                  SELECT 1 FROM sehatlink.facility_department other
+                  WHERE other.department_id = fd.department_id AND other.facility_id <> fd.facility_id
+                ) AS is_shared
+         FROM sehatlink.facility_department fd
+         JOIN sehatlink.department d ON d.department_id = fd.department_id
+         WHERE fd.facility_id = $1
+         ORDER BY d.department_name`,
+        [req.staff!.facility_id],
+      );
+      res.json({ success: true, total: result.rowCount, data: result.rows });
+    } catch {
+      res.status(500).json({ success: false, message: "Unable to fetch hospital departments" });
+    }
+  },
+);
+
+router.get(
+  "/departments/catalog",
+  authenticate,
+  requireHospitalStaff,
+  requireHospitalPermission("DEPARTMENTS_VIEW"),
+  async (req: HospitalRequest, res) => {
+    try {
+      const result = await pool.query(
+        `SELECT d.department_id, d.department_name, d.description
+         FROM sehatlink.department d
+         WHERE NOT EXISTS (
+           SELECT 1 FROM sehatlink.facility_department fd
+           WHERE fd.facility_id = $1 AND fd.department_id = d.department_id
+         )
+         ORDER BY d.department_name`,
+        [req.staff!.facility_id],
+      );
+      res.json({ success: true, total: result.rowCount, data: result.rows });
+    } catch {
+      res.status(500).json({ success: false, message: "Unable to fetch department catalog" });
+    }
+  },
+);
 
 router.post("/departments", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
   const parsed = departmentCreateSchema.safeParse(req.body);
@@ -404,42 +929,61 @@ router.post("/departments", authenticate, requireHospitalStaff, requireHospitalA
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`department:${data.department_name.toLowerCase()}`]);
-    let department = await client.query(
-      `SELECT department_id, department_name, description
-       FROM sehatlink.department WHERE LOWER(department_name) = LOWER($1)
-       ORDER BY department_id LIMIT 1 FOR SHARE`,
-      [data.department_name]
-    );
-    if (!department.rowCount) {
-      department = await client.query(
-        `INSERT INTO sehatlink.department (department_name, description)
-         VALUES ($1, $2)
-         RETURNING department_id, department_name, description`,
-        [data.department_name, data.description ?? null]
+    let departmentRow: { department_id: number; department_name: string; description: string | null };
+
+    if ("department_id" in data) {
+      const found = await client.query(
+        `SELECT department_id, department_name, description
+         FROM sehatlink.department WHERE department_id = $1 FOR SHARE`,
+        [data.department_id],
       );
-    } else if (data.description !== undefined && (data.description || null) !== (department.rows[0].description ?? null)) {
-      const shared = await client.query(
-        `SELECT 1 FROM sehatlink.facility_department
-         WHERE department_id = $1 LIMIT 1`,
-        [department.rows[0].department_id]
-      );
-      if (shared.rowCount) {
+      if (found.rowCount !== 1) {
         await client.query("ROLLBACK");
-        res.status(409).json({ success: false, message: "This department catalog entry already has facility links; its shared description cannot be changed while adding it" });
+        res.status(404).json({ success: false, message: "Department does not exist in the shared catalog" });
         return;
       }
-      department = await client.query(
-        `UPDATE sehatlink.department SET description = $1
-         WHERE department_id = $2
-         RETURNING department_id, department_name, description`,
-        [data.description || null, department.rows[0].department_id]
+      departmentRow = found.rows[0];
+    } else {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`department:${data.department_name.toLowerCase()}`]);
+      let department = await client.query(
+        `SELECT department_id, department_name, description
+         FROM sehatlink.department WHERE LOWER(department_name) = LOWER($1)
+         ORDER BY department_id LIMIT 1 FOR SHARE`,
+        [data.department_name],
       );
+      if (!department.rowCount) {
+        department = await client.query(
+          `INSERT INTO sehatlink.department (department_name, description)
+           VALUES ($1, $2)
+           RETURNING department_id, department_name, description`,
+          [data.department_name, data.description ?? null],
+        );
+      } else if (data.description !== undefined && (data.description || null) !== (department.rows[0].description ?? null)) {
+        const shared = await client.query(
+          `SELECT 1 FROM sehatlink.facility_department WHERE department_id = $1 LIMIT 1`,
+          [department.rows[0].department_id],
+        );
+        if (shared.rowCount) {
+          await client.query("ROLLBACK");
+          res.status(409).json({
+            success: false,
+            message: "This department catalog entry already has facility links; its shared description cannot be changed while adding it",
+          });
+          return;
+        }
+        department = await client.query(
+          `UPDATE sehatlink.department SET description = $1
+           WHERE department_id = $2
+           RETURNING department_id, department_name, description`,
+          [data.description || null, department.rows[0].department_id],
+        );
+      }
+      departmentRow = department.rows[0];
     }
+
     const alreadyLinked = await client.query(
-      `SELECT 1 FROM sehatlink.facility_department
-       WHERE facility_id = $1 AND department_id = $2`,
-      [req.staff!.facility_id, department.rows[0].department_id]
+      `SELECT 1 FROM sehatlink.facility_department WHERE facility_id = $1 AND department_id = $2`,
+      [req.staff!.facility_id, departmentRow.department_id],
     );
     if (alreadyLinked.rowCount) {
       await client.query("ROLLBACK");
@@ -449,18 +993,30 @@ router.post("/departments", authenticate, requireHospitalStaff, requireHospitalA
     const association = await client.query(
       `INSERT INTO sehatlink.facility_department
          (facility_id, department_id, verification_status, source_url, is_mock)
-       VALUES ($1, $2, 'Pending', $3, true)
+       VALUES ($1, $2, 'Pending', $3, $4)
        RETURNING verification_status, source_url, is_mock`,
-      [req.staff!.facility_id, department.rows[0].department_id, data.source_url || null]
+      [req.staff!.facility_id, departmentRow.department_id, data.source_url || null, isMockMode()],
+    );
+    const sharedNow = await client.query(
+      `SELECT 1 FROM sehatlink.facility_department WHERE department_id = $1 AND facility_id <> $2 LIMIT 1`,
+      [departmentRow.department_id, req.staff!.facility_id],
     );
     await client.query(
       `INSERT INTO sehatlink.audit_log
          (actor_user_id, action, entity_type, entity_id, outcome, is_mock)
-       VALUES ($1, 'ADD_FACILITY_DEPARTMENT', 'DEPARTMENT', $2, 'Success', true)`,
-      [req.user!.user_id, String(department.rows[0].department_id)]
+       VALUES ($1, 'ADD_FACILITY_DEPARTMENT', 'DEPARTMENT', $2, 'Success', $3)`,
+      [req.user!.user_id, String(departmentRow.department_id), isMockMode()],
     );
     await client.query("COMMIT");
-    res.status(201).json({ success: true, data: { ...department.rows[0], ...association.rows[0], can_manage: true } });
+    res.status(201).json({
+      success: true,
+      data: {
+        ...departmentRow,
+        ...association.rows[0],
+        can_manage: Boolean(association.rows[0].is_mock),
+        is_shared: Boolean(sharedNow.rowCount),
+      },
+    });
   } catch {
     await client.query("ROLLBACK").catch(() => undefined);
     console.error("Hospital department creation failed");
@@ -486,9 +1042,9 @@ router.patch("/departments/:id", authenticate, requireHospitalStaff, requireHosp
               fd.source_url, fd.verification_status
        FROM sehatlink.facility_department fd
        JOIN sehatlink.department d ON d.department_id = fd.department_id
-       WHERE fd.facility_id = $1 AND fd.department_id = $2 AND fd.is_mock = true
+       WHERE fd.facility_id = $1 AND fd.department_id = $2 AND fd.is_mock = $3
        FOR UPDATE OF fd, d`,
-      [req.staff!.facility_id, departmentId]
+      [req.staff!.facility_id, departmentId, isMockMode()],
     );
     if (current.rowCount !== 1) {
       await client.query("ROLLBACK");
@@ -497,22 +1053,23 @@ router.patch("/departments/:id", authenticate, requireHospitalStaff, requireHosp
     }
     const old = current.rows[0];
     const catalogTextChanges = data.department_name !== old.department_name || data.description !== (old.description ?? "");
+    const shared = await client.query(
+      `SELECT 1 FROM sehatlink.facility_department WHERE department_id = $1 AND facility_id <> $2 LIMIT 1`,
+      [departmentId, req.staff!.facility_id],
+    );
     if (catalogTextChanges) {
       await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`department:${data.department_name.toLowerCase()}`]);
-      const shared = await client.query(
-        `SELECT 1 FROM sehatlink.facility_department
-         WHERE department_id = $1 AND facility_id <> $2 LIMIT 1`,
-        [departmentId, req.staff!.facility_id]
-      );
       if (shared.rowCount) {
         await client.query("ROLLBACK");
-        res.status(409).json({ success: false, message: "This department catalog entry is shared with another facility; its name and description cannot be changed here" });
+        res.status(409).json({
+          success: false,
+          message: "This department catalog entry is shared with another facility; its name and description cannot be changed here",
+        });
         return;
       }
       const duplicate = await client.query(
-        `SELECT 1 FROM sehatlink.department
-         WHERE LOWER(department_name) = LOWER($1) AND department_id <> $2`,
-        [data.department_name, departmentId]
+        `SELECT 1 FROM sehatlink.department WHERE LOWER(department_name) = LOWER($1) AND department_id <> $2`,
+        [data.department_name, departmentId],
       );
       if (duplicate.rowCount) {
         await client.query("ROLLBACK");
@@ -520,26 +1077,35 @@ router.patch("/departments/:id", authenticate, requireHospitalStaff, requireHosp
         return;
       }
       await client.query(
-        `UPDATE sehatlink.department SET department_name = $1, description = $2
-         WHERE department_id = $3`,
-        [data.department_name, data.description || null, departmentId]
+        `UPDATE sehatlink.department SET department_name = $1, description = $2 WHERE department_id = $3`,
+        [data.department_name, data.description || null, departmentId],
       );
     }
     const updatedAssociation = await client.query(
       `UPDATE sehatlink.facility_department
        SET source_url = $1, verification_status = 'Pending'
-       WHERE facility_id = $2 AND department_id = $3 AND is_mock = true
+       WHERE facility_id = $2 AND department_id = $3 AND is_mock = $4
        RETURNING verification_status, source_url, is_mock`,
-      [data.source_url || null, req.staff!.facility_id, departmentId]
+      [data.source_url || null, req.staff!.facility_id, departmentId, isMockMode()],
     );
     await client.query(
       `INSERT INTO sehatlink.audit_log
          (actor_user_id, action, entity_type, entity_id, outcome, is_mock)
-       VALUES ($1, 'UPDATE_FACILITY_DEPARTMENT', 'DEPARTMENT', $2, 'Success', true)`,
-      [req.user!.user_id, String(departmentId)]
+       VALUES ($1, 'UPDATE_FACILITY_DEPARTMENT', 'DEPARTMENT', $2, 'Success', $3)`,
+      [req.user!.user_id, String(departmentId), isMockMode()],
     );
     await client.query("COMMIT");
-    res.json({ success: true, data: { department_id: departmentId, department_name: data.department_name, description: data.description || null, ...updatedAssociation.rows[0], can_manage: true } });
+    res.json({
+      success: true,
+      data: {
+        department_id: departmentId,
+        department_name: data.department_name,
+        description: data.description || null,
+        ...updatedAssociation.rows[0],
+        can_manage: true,
+        is_shared: Boolean(shared.rowCount),
+      },
+    });
   } catch {
     await client.query("ROLLBACK").catch(() => undefined);
     console.error("Hospital department update failed");
@@ -560,20 +1126,28 @@ router.delete("/departments/:id", authenticate, requireHospitalStaff, requireHos
     await client.query("BEGIN");
     const removed = await client.query(
       `DELETE FROM sehatlink.facility_department
-       WHERE facility_id = $1 AND department_id = $2 AND is_mock = true
+       WHERE facility_id = $1 AND department_id = $2 AND is_mock = $3
        RETURNING department_id`,
-      [req.staff!.facility_id, departmentId]
+      [req.staff!.facility_id, departmentId, isMockMode()],
     );
     if (!removed.rowCount) {
       await client.query("ROLLBACK");
       res.status(404).json({ success: false, message: "Removable department association not found" });
       return;
     }
+    await client
+      .query(
+        `UPDATE sehatlink.hospital_staff SET department_id = NULL WHERE facility_id = $1 AND department_id = $2`,
+        [req.staff!.facility_id, departmentId],
+      )
+      .catch((err: any) => {
+        if (err?.code !== "42703") throw err;
+      });
     await client.query(
       `INSERT INTO sehatlink.audit_log
          (actor_user_id, action, entity_type, entity_id, outcome, is_mock)
-       VALUES ($1, 'REMOVE_FACILITY_DEPARTMENT', 'DEPARTMENT', $2, 'Success', true)`,
-      [req.user!.user_id, String(departmentId)]
+       VALUES ($1, 'REMOVE_FACILITY_DEPARTMENT', 'DEPARTMENT', $2, 'Success', $3)`,
+      [req.user!.user_id, String(departmentId), isMockMode()],
     );
     await client.query("COMMIT");
     res.json({ success: true, message: "Department removed from this hospital" });
@@ -585,79 +1159,117 @@ router.delete("/departments/:id", authenticate, requireHospitalStaff, requireHos
   }
 });
 
-router.get("/services", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
-  try {
-    const result = await pool.query(
-      `SELECT fs.service_id, s.service_name, s.description,
-              fs.verification_status, fs.source_url, fs.is_mock,
-              fs.is_mock AS can_manage,
-              oi.operational_id, oi.operational_status, oi.total_capacity,
-              oi.available_capacity, oi.notes AS operational_notes,
-              oi.source_url AS operational_source_url, oi.verification_status AS operational_verification_status,
-              oi.last_updated
-       FROM sehatlink.facility_service fs
-       JOIN sehatlink.service s ON s.service_id = fs.service_id
-       LEFT JOIN LATERAL (
-         SELECT x.operational_id, x.operational_status, x.total_capacity,
-                x.available_capacity, x.notes, x.source_url,
-                x.verification_status, x.last_updated
-         FROM sehatlink.hospital_operational_info x
-         WHERE x.facility_id = fs.facility_id AND x.service_id = fs.service_id
-           AND x.is_mock = fs.is_mock
-         ORDER BY x.last_updated DESC NULLS LAST, x.operational_id DESC
-         LIMIT 1
-       ) oi ON true
-       WHERE fs.facility_id = $1
-       ORDER BY s.service_name`,
-      [req.staff!.facility_id]
-    );
-    res.json({ success: true, total: result.rowCount, data: result.rows });
-  } catch {
-    res.status(500).json({ success: false, message: "Unable to fetch hospital services" });
-  }
-});
+router.get(
+  "/services",
+  authenticate,
+  requireHospitalStaff,
+  requireHospitalPermission("SERVICES_VIEW", "OPERATIONS_VIEW", "OPERATIONS_MANAGE", "PROFILE_VIEW"),
+  async (req: HospitalRequest, res) => {
+    try {
+      const result = await pool.query(
+        `SELECT fs.service_id, s.service_name, s.description,
+                fs.verification_status, fs.source_url, fs.is_mock,
+                fs.is_mock AS can_manage,
+                EXISTS (
+                  SELECT 1 FROM sehatlink.facility_service other
+                  WHERE other.service_id = fs.service_id AND other.facility_id <> fs.facility_id
+                ) AS is_shared,
+                oi.operational_id, oi.operational_status, oi.total_capacity,
+                oi.available_capacity, oi.notes AS operational_notes,
+                oi.source_url AS operational_source_url, oi.verification_status AS operational_verification_status,
+                oi.last_updated
+         FROM sehatlink.facility_service fs
+         JOIN sehatlink.service s ON s.service_id = fs.service_id
+         LEFT JOIN LATERAL (
+           SELECT x.operational_id, x.operational_status, x.total_capacity,
+                  x.available_capacity, x.notes, x.source_url,
+                  x.verification_status, x.last_updated
+           FROM sehatlink.hospital_operational_info x
+           WHERE x.facility_id = fs.facility_id AND x.service_id = fs.service_id
+             AND x.is_mock = fs.is_mock
+           ORDER BY x.last_updated DESC NULLS LAST, x.operational_id DESC
+           LIMIT 1
+         ) oi ON true
+         WHERE fs.facility_id = $1
+         ORDER BY s.service_name`,
+        [req.staff!.facility_id],
+      );
+      res.json({ success: true, total: result.rowCount, data: result.rows });
+    } catch {
+      res.status(500).json({ success: false, message: "Unable to fetch hospital services" });
+    }
+  },
+);
 
-router.get("/services/catalog", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
-  try {
-    const result = await pool.query(
-      `SELECT s.service_id, s.service_name, s.description
-       FROM sehatlink.service s
-       WHERE NOT EXISTS (
-         SELECT 1 FROM sehatlink.facility_service fs
-         WHERE fs.facility_id = $1 AND fs.service_id = s.service_id
-       )
-       ORDER BY s.service_name`,
-      [req.staff!.facility_id]
-    );
-    res.json({ success: true, total: result.rowCount, data: result.rows });
-  } catch {
-    res.status(500).json({ success: false, message: "Unable to fetch service catalog" });
-  }
-});
+router.get(
+  "/services/catalog",
+  authenticate,
+  requireHospitalStaff,
+  requireHospitalPermission("SERVICES_VIEW"),
+  async (req: HospitalRequest, res) => {
+    try {
+      const result = await pool.query(
+        `SELECT s.service_id, s.service_name, s.description
+         FROM sehatlink.service s
+         WHERE NOT EXISTS (
+           SELECT 1 FROM sehatlink.facility_service fs
+           WHERE fs.facility_id = $1 AND fs.service_id = s.service_id
+         )
+         ORDER BY s.service_name`,
+        [req.staff!.facility_id],
+      );
+      res.json({ success: true, total: result.rowCount, data: result.rows });
+    } catch {
+      res.status(500).json({ success: false, message: "Unable to fetch service catalog" });
+    }
+  },
+);
 
 router.post("/services", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
   const parsed = serviceAddSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ success: false, message: "Select an existing service", errors: parsed.error.issues });
+    res.status(400).json({ success: false, message: "Select or enter a valid service", errors: parsed.error.issues });
     return;
   }
+  const data = parsed.data;
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    const service = await client.query(
-      `SELECT service_id, service_name, description
-       FROM sehatlink.service WHERE service_id = $1 FOR SHARE`,
-      [parsed.data.service_id]
-    );
-    if (service.rowCount !== 1) {
-      await client.query("ROLLBACK");
-      res.status(404).json({ success: false, message: "Service does not exist in the shared catalog" });
-      return;
+    let serviceRow: { service_id: number; service_name: string; description: string | null };
+
+    if ("service_id" in data) {
+      const service = await client.query(
+        `SELECT service_id, service_name, description FROM sehatlink.service WHERE service_id = $1 FOR SHARE`,
+        [data.service_id],
+      );
+      if (service.rowCount !== 1) {
+        await client.query("ROLLBACK");
+        res.status(404).json({ success: false, message: "Service does not exist in the shared catalog" });
+        return;
+      }
+      serviceRow = service.rows[0];
+    } else {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`service:${data.service_name.toLowerCase()}`]);
+      let service = await client.query(
+        `SELECT service_id, service_name, description
+         FROM sehatlink.service WHERE LOWER(service_name) = LOWER($1)
+         ORDER BY service_id LIMIT 1 FOR SHARE`,
+        [data.service_name],
+      );
+      if (!service.rowCount) {
+        service = await client.query(
+          `INSERT INTO sehatlink.service (service_name, description)
+           VALUES ($1, $2)
+           RETURNING service_id, service_name, description`,
+          [data.service_name, data.description ?? null],
+        );
+      }
+      serviceRow = service.rows[0];
     }
+
     const duplicate = await client.query(
-      `SELECT 1 FROM sehatlink.facility_service
-       WHERE facility_id = $1 AND service_id = $2`,
-      [req.staff!.facility_id, parsed.data.service_id]
+      `SELECT 1 FROM sehatlink.facility_service WHERE facility_id = $1 AND service_id = $2`,
+      [req.staff!.facility_id, serviceRow.service_id],
     );
     if (duplicate.rowCount) {
       await client.query("ROLLBACK");
@@ -667,18 +1279,30 @@ router.post("/services", authenticate, requireHospitalStaff, requireHospitalAdmi
     const association = await client.query(
       `INSERT INTO sehatlink.facility_service
          (facility_id, service_id, verification_status, source_url, is_mock)
-       VALUES ($1, $2, 'Pending', NULL, true)
+       VALUES ($1, $2, 'Pending', $3, $4)
        RETURNING verification_status, source_url, is_mock`,
-      [req.staff!.facility_id, parsed.data.service_id]
+      [req.staff!.facility_id, serviceRow.service_id, data.source_url || null, isMockMode()],
+    );
+    const sharedNow = await client.query(
+      `SELECT 1 FROM sehatlink.facility_service WHERE service_id = $1 AND facility_id <> $2 LIMIT 1`,
+      [serviceRow.service_id, req.staff!.facility_id],
     );
     await client.query(
       `INSERT INTO sehatlink.audit_log
          (actor_user_id, action, entity_type, entity_id, outcome, is_mock)
-       VALUES ($1, 'ADD_FACILITY_SERVICE', 'SERVICE', $2, 'Success', true)`,
-      [req.user!.user_id, String(parsed.data.service_id)]
+       VALUES ($1, 'ADD_FACILITY_SERVICE', 'SERVICE', $2, 'Success', $3)`,
+      [req.user!.user_id, String(serviceRow.service_id), isMockMode()],
     );
     await client.query("COMMIT");
-    res.status(201).json({ success: true, data: { ...service.rows[0], ...association.rows[0], can_manage: true } });
+    res.status(201).json({
+      success: true,
+      data: {
+        ...serviceRow,
+        ...association.rows[0],
+        can_manage: Boolean(association.rows[0].is_mock),
+        is_shared: Boolean(sharedNow.rowCount),
+      },
+    });
   } catch {
     await client.query("ROLLBACK").catch(() => undefined);
     console.error("Hospital service association failed");
@@ -690,84 +1314,107 @@ router.post("/services", authenticate, requireHospitalStaff, requireHospitalAdmi
 
 // Operational availability is stored as a history of reports in the existing
 // hospital_operational_info table; edits append a new report instead of erasing history.
-router.put("/services/:id", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
-  const serviceId = Number(req.params.id);
-  const parsed = serviceUpdateSchema.safeParse(req.body);
-  if (!Number.isSafeInteger(serviceId) || serviceId <= 0 || !parsed.success) {
-    res.status(400).json({ success: false, message: "Invalid service update", errors: parsed.success ? undefined : parsed.error.issues });
-    return;
-  }
-  const data = parsed.data;
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    const association = await client.query(
-      `SELECT s.description FROM sehatlink.facility_service fs
-       JOIN sehatlink.service s ON s.service_id = fs.service_id
-       WHERE fs.facility_id = $1 AND fs.service_id = $2 AND fs.is_mock = true
-       FOR UPDATE OF fs, s`,
-      [req.staff!.facility_id, serviceId]
-    );
-    if (association.rowCount !== 1) {
-      await client.query("ROLLBACK");
-      res.status(404).json({ success: false, message: "Editable service association not found" });
+router.put(
+  "/services/:id",
+  authenticate,
+  requireHospitalStaff,
+  requireHospitalPermission("OPERATIONS_MANAGE"),
+  async (req: HospitalRequest, res) => {
+    const serviceId = Number(req.params.id);
+    const parsed = serviceUpdateSchema.safeParse(req.body);
+    if (!Number.isSafeInteger(serviceId) || serviceId <= 0 || !parsed.success) {
+      res.status(400).json({ success: false, message: "Invalid service update", errors: parsed.success ? undefined : parsed.error.issues });
       return;
     }
-    if (data.description !== (association.rows[0].description ?? "")) {
-      const shared = await client.query(
-        `SELECT 1 FROM (
-           SELECT facility_id FROM sehatlink.facility_service WHERE service_id = $1
-           UNION ALL
-           SELECT facility_id FROM sehatlink.hospital_operational_info WHERE service_id = $1
-         ) linked
-         WHERE facility_id <> $2 LIMIT 1`,
-        [serviceId, req.staff!.facility_id]
+    const data = parsed.data;
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const association = await client.query(
+        `SELECT s.description, fs.source_url FROM sehatlink.facility_service fs
+         JOIN sehatlink.service s ON s.service_id = fs.service_id
+         WHERE fs.facility_id = $1 AND fs.service_id = $2 AND fs.is_mock = $3
+         FOR UPDATE OF fs, s`,
+        [req.staff!.facility_id, serviceId, isMockMode()],
       );
-      if (shared.rowCount) {
+      if (association.rowCount !== 1) {
         await client.query("ROLLBACK");
-        res.status(409).json({ success: false, message: "This service catalog entry is shared with another facility; its description cannot be changed here" });
+        res.status(404).json({ success: false, message: "Editable service association not found" });
         return;
       }
-      await client.query(
-        `UPDATE sehatlink.service SET description = $1 WHERE service_id = $2`,
-        [data.description || null, serviceId]
+      const catalogChanged = data.description !== (association.rows[0].description ?? "");
+      const sourceChanged = (data.source_url || null) !== (association.rows[0].source_url ?? null);
+      if ((catalogChanged || sourceChanged) && !req.staff!.is_admin) {
+        await client.query("ROLLBACK");
+        res.status(403).json({ success: false, message: "Only hospital administrators can modify service catalog descriptions or listing URLs" });
+        return;
+      }
+      if (catalogChanged) {
+        const shared = await client.query(
+          `SELECT 1 FROM (
+             SELECT facility_id FROM sehatlink.facility_service WHERE service_id = $1
+             UNION ALL
+             SELECT facility_id FROM sehatlink.hospital_operational_info WHERE service_id = $1
+           ) linked
+           WHERE facility_id <> $2 LIMIT 1`,
+          [serviceId, req.staff!.facility_id],
+        );
+        if (shared.rowCount) {
+          await client.query("ROLLBACK");
+          res.status(409).json({
+            success: false,
+            message: "This service catalog entry is shared with another facility; its description cannot be changed here",
+          });
+          return;
+        }
+        await client.query(`UPDATE sehatlink.service SET description = $1 WHERE service_id = $2`, [data.description || null, serviceId]);
+      }
+      if (req.staff!.is_admin) {
+        await client.query(
+          `UPDATE sehatlink.facility_service
+           SET source_url = $1,
+               verification_status = CASE WHEN source_url IS DISTINCT FROM $1 THEN 'Pending' ELSE verification_status END
+           WHERE facility_id = $2 AND service_id = $3 AND is_mock = $4`,
+          [data.source_url || null, req.staff!.facility_id, serviceId, isMockMode()],
+        );
+      }
+      const operational = await client.query(
+        `INSERT INTO sehatlink.hospital_operational_info
+           (facility_id, service_id, operational_status, total_capacity,
+            available_capacity, updated_by, source_url, verification_status,
+            last_updated, notes, is_mock)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'Pending', NOW(), $8, $9)
+         RETURNING operational_id, operational_status, total_capacity,
+                   available_capacity, source_url, verification_status, last_updated, notes`,
+        [
+          req.staff!.facility_id,
+          serviceId,
+          data.operational_status,
+          data.total_capacity,
+          data.available_capacity,
+          req.staff!.staff_id,
+          data.source_url || null,
+          data.notes,
+          isMockMode(),
+        ],
       );
+      await client.query(
+        `INSERT INTO sehatlink.audit_log
+           (actor_user_id, action, entity_type, entity_id, outcome, is_mock)
+         VALUES ($1, 'UPDATE_SERVICE_OPERATIONAL_INFO', 'SERVICE', $2, 'Success', $3)`,
+        [req.user!.user_id, String(serviceId), isMockMode()],
+      );
+      await client.query("COMMIT");
+      res.json({ success: true, data: operational.rows[0] });
+    } catch {
+      await client.query("ROLLBACK").catch(() => undefined);
+      console.error("Hospital service update failed");
+      res.status(500).json({ success: false, message: "Unable to update service details" });
+    } finally {
+      client.release();
     }
-    await client.query(
-      `UPDATE sehatlink.facility_service
-       SET source_url = $1,
-           verification_status = CASE WHEN source_url IS DISTINCT FROM $1 THEN 'Pending' ELSE verification_status END
-       WHERE facility_id = $2 AND service_id = $3 AND is_mock = true`,
-      [data.source_url || null, req.staff!.facility_id, serviceId]
-    );
-    const operational = await client.query(
-      `INSERT INTO sehatlink.hospital_operational_info
-         (facility_id, service_id, operational_status, total_capacity,
-          available_capacity, updated_by, source_url, verification_status,
-          last_updated, notes, is_mock)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'Pending', NOW(), $8, true)
-       RETURNING operational_id, operational_status, total_capacity,
-                 available_capacity, source_url, verification_status, last_updated, notes`,
-      [req.staff!.facility_id, serviceId, data.operational_status,
-        data.total_capacity, data.available_capacity, req.staff!.staff_id,
-        data.source_url || null, data.notes]
-    );
-    await client.query(
-      `INSERT INTO sehatlink.audit_log
-         (actor_user_id, action, entity_type, entity_id, outcome, is_mock)
-       VALUES ($1, 'UPDATE_SERVICE_OPERATIONAL_INFO', 'SERVICE', $2, 'Success', true)`,
-      [req.user!.user_id, String(serviceId)]
-    );
-    await client.query("COMMIT");
-    res.json({ success: true, data: operational.rows[0] });
-  } catch {
-    await client.query("ROLLBACK").catch(() => undefined);
-    console.error("Hospital service update failed");
-    res.status(500).json({ success: false, message: "Unable to update service details" });
-  } finally {
-    client.release();
-  }
-});
+  },
+);
 
 router.delete("/services/:id", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
   const serviceId = Number(req.params.id);
@@ -780,9 +1427,9 @@ router.delete("/services/:id", authenticate, requireHospitalStaff, requireHospit
     await client.query("BEGIN");
     const removed = await client.query(
       `DELETE FROM sehatlink.facility_service
-       WHERE facility_id = $1 AND service_id = $2 AND is_mock = true
+       WHERE facility_id = $1 AND service_id = $2 AND is_mock = $3
        RETURNING service_id`,
-      [req.staff!.facility_id, serviceId]
+      [req.staff!.facility_id, serviceId, isMockMode()],
     );
     if (!removed.rowCount) {
       await client.query("ROLLBACK");
@@ -792,8 +1439,8 @@ router.delete("/services/:id", authenticate, requireHospitalStaff, requireHospit
     await client.query(
       `INSERT INTO sehatlink.audit_log
          (actor_user_id, action, entity_type, entity_id, outcome, is_mock)
-       VALUES ($1, 'REMOVE_FACILITY_SERVICE', 'SERVICE', $2, 'Success', true)`,
-      [req.user!.user_id, String(serviceId)]
+       VALUES ($1, 'REMOVE_FACILITY_SERVICE', 'SERVICE', $2, 'Success', $3)`,
+      [req.user!.user_id, String(serviceId), isMockMode()],
     );
     await client.query("COMMIT");
     res.json({ success: true, message: "Service removed from this hospital" });
@@ -807,121 +1454,254 @@ router.delete("/services/:id", authenticate, requireHospitalStaff, requireHospit
 
 // Facility profile is canonical data in healthcare_facility. Approval fields
 // remain read-only; development admins can edit only mock facility rows.
-const facilityProfileSchema = z.object({
-  facility_name: z.string().trim().min(2).max(250),
-  facility_type: z.string().trim().min(2).max(100),
-  ownership: z.string().trim().max(100).nullable(),
-  country: z.string().trim().max(100),
-  province: z.string().trim().max(100),
-  city: z.string().trim().max(100),
-  district: z.string().trim().max(100).nullable(),
-  area: z.string().trim().max(150).nullable(),
-  address: z.string().trim().max(5000).nullable(),
-  phone: z.string().trim().max(150).nullable(),
-  email: z.union([z.string().trim().email().max(250), z.literal("")]).nullable(),
-  website: httpSourceUrl,
-  latitude: z.number().min(-90).max(90).nullable(),
-  longitude: z.number().min(-180).max(180).nullable(),
-  published_specialties: z.string().trim().max(5000).nullable(),
-  published_emergency: z.string().trim().max(5000).nullable(),
-  published_timings: z.string().trim().max(5000).nullable(),
-}).strict().refine(data => (data.latitude === null) === (data.longitude === null), {
-  message: "Latitude and longitude must both be provided or both be empty",
-  path: ["longitude"],
-});
+const facilityProfileSchema = z
+  .object({
+    facility_name: z.string().trim().min(2).max(250),
+    facility_type: z.string().trim().min(2).max(100),
+    ownership: z.string().trim().max(100).nullable(),
+    country: z.string().trim().max(100),
+    province: z.string().trim().max(100),
+    city: z.string().trim().max(100),
+    district: z.string().trim().max(100).nullable(),
+    area: z.string().trim().max(150).nullable(),
+    address: z.string().trim().max(5000).nullable(),
+    phone: z.string().trim().max(150).nullable(),
+    email: z.union([z.string().trim().email().max(250), z.literal("")]).nullable(),
+    website: httpSourceUrl,
+    description: z.string().trim().max(5000).nullable().optional(),
+    latitude: z.number().min(-90).max(90).nullable(),
+    longitude: z.number().min(-180).max(180).nullable(),
+    published_specialties: z.string().trim().max(5000).nullable(),
+    published_emergency: z.string().trim().max(5000).nullable(),
+    published_timings: z.string().trim().max(5000).nullable(),
+  })
+  .strict()
+  .refine(data => (data.latitude === null) === (data.longitude === null), {
+    message: "Latitude and longitude must both be provided or both be empty",
+    path: ["longitude"],
+  });
 
-router.get("/profile", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
-  try {
-    const [facility, departments, specialties, publishedDetails] = await Promise.all([
-      pool.query(
-        `SELECT f.facility_id, f.facility_name, f.facility_type, f.ownership,
-                f.country, f.province, f.city, f.district, f.area, f.address,
-                f.phone, f.email, f.website, f.latitude, f.longitude,
-                f.published_specialties, f.published_emergency, f.published_timings,
-                f.verification_status, f.location_verification, f.last_checked,
-                f.is_mock AS can_manage,
-                d.location_status, d.total_departments, d.total_specialties,
-                d.total_services, d.total_doctors
-         FROM sehatlink.healthcare_facility f
-         LEFT JOIN sehatlink.vw_healthcare_discovery d ON d.facility_id = f.facility_id
-         WHERE f.facility_id = $1`,
-        [req.staff!.facility_id]
-      ),
-      pool.query(
-        `SELECT d.department_id, d.department_name, d.description,
-                fd.verification_status, fd.source_url, fd.is_mock
-         FROM sehatlink.facility_department fd
-         JOIN sehatlink.department d ON d.department_id = fd.department_id
-         WHERE fd.facility_id = $1 ORDER BY d.department_name`,
-        [req.staff!.facility_id]
-      ),
-      pool.query(
-        `SELECT s.specialty_id, s.specialty_name, s.description,
-                fs.verification_status, fs.source_url, fs.is_mock
-         FROM sehatlink.facility_specialty fs
-         JOIN sehatlink.specialty s ON s.specialty_id = fs.specialty_id
-         WHERE fs.facility_id = $1 ORDER BY s.specialty_name`,
-        [req.staff!.facility_id]
-      ),
-      pool.query(
-        `SELECT field_name, field_value, source_url, collected_at
-         FROM sehatlink.facility_published_detail
-         WHERE facility_id = $1 ORDER BY field_name, collected_at DESC`,
-        [req.staff!.facility_id]
-      ),
-    ]);
-    if (facility.rowCount !== 1) { res.status(404).json({ success: false, message: "Hospital facility not found" }); return; }
-    res.json({ success: true, data: { profile: facility.rows[0], departments: departments.rows, specialties: specialties.rows, published_details: publishedDetails.rows } });
-  } catch {
-    res.status(500).json({ success: false, message: "Unable to load hospital profile" });
-  }
-});
+router.get(
+  "/profile",
+  authenticate,
+  requireHospitalStaff,
+  requireHospitalPermission("PROFILE_VIEW"),
+  async (req: HospitalRequest, res) => {
+    try {
+      const [facility, departments, specialties, publishedDetails, regulatoryInfo] = await Promise.all([
+        pool
+          .query(
+            `SELECT f.facility_id, f.facility_name, f.facility_type, f.ownership,
+                    f.country, f.province, f.city, f.district, f.area, f.address,
+                    f.phone, f.email, f.website, f.description,
+                    (f.logo_blob_reference IS NOT NULL) AS has_logo,
+                    f.latitude, f.longitude,
+                    f.published_specialties, f.published_emergency, f.published_timings,
+                    f.verification_status, f.location_verification, f.last_checked, f.updated_at,
+                    (f.is_mock = $2) AS can_manage,
+                    d.location_status, d.total_departments, d.total_specialties,
+                    d.total_services, d.total_doctors
+             FROM sehatlink.healthcare_facility f
+             LEFT JOIN sehatlink.vw_healthcare_discovery d ON d.facility_id = f.facility_id
+             WHERE f.facility_id = $1`,
+            [req.staff!.facility_id, isMockMode()],
+          )
+          .catch(async (err: any) => {
+            if (err?.code !== "42703") throw err;
+            return pool.query(
+              `SELECT f.facility_id, f.facility_name, f.facility_type, f.ownership,
+                      f.country, f.province, f.city, f.district, f.area, f.address,
+                      f.phone, f.email, f.website, NULL::text AS description, false AS has_logo,
+                      f.latitude, f.longitude,
+                      f.published_specialties, f.published_emergency, f.published_timings,
+                      f.verification_status, f.location_verification, f.last_checked, f.updated_at,
+                      (f.is_mock = $2) AS can_manage,
+                      d.location_status, d.total_departments, d.total_specialties,
+                      d.total_services, d.total_doctors
+               FROM sehatlink.healthcare_facility f
+               LEFT JOIN sehatlink.vw_healthcare_discovery d ON d.facility_id = f.facility_id
+               WHERE f.facility_id = $1`,
+              [req.staff!.facility_id, isMockMode()],
+            );
+          }),
+        pool.query(
+          `SELECT d.department_id, d.department_name, d.description,
+                  fd.verification_status, fd.source_url, fd.is_mock
+           FROM sehatlink.facility_department fd
+           JOIN sehatlink.department d ON d.department_id = fd.department_id
+           WHERE fd.facility_id = $1 ORDER BY d.department_name`,
+          [req.staff!.facility_id],
+        ),
+        pool.query(
+          `SELECT s.specialty_id, s.specialty_name, s.description,
+                  fs.verification_status, fs.source_url, fs.is_mock
+           FROM sehatlink.facility_specialty fs
+           JOIN sehatlink.specialty s ON s.specialty_id = fs.specialty_id
+           WHERE fs.facility_id = $1 ORDER BY s.specialty_name`,
+          [req.staff!.facility_id],
+        ),
+        pool.query(
+          `SELECT field_name, field_value, source_url, collected_at
+           FROM sehatlink.facility_published_detail
+           WHERE facility_id = $1 ORDER BY field_name, collected_at DESC`,
+          [req.staff!.facility_id],
+        ),
+        pool
+          .query(
+            `SELECT reference_no, shcc_number, shcc_license_status,
+                    shcc_verification_status, pmdc_verification_status, approved_at
+             FROM sehatlink.hospital_application
+             WHERE (activated_facility_id = $1 OR matched_facility_id = $1)
+               AND status IN ('Approved', 'Invitation Sent', 'Activated')
+             ORDER BY approved_at DESC NULLS LAST LIMIT 1`,
+            [req.staff!.facility_id],
+          )
+          .catch(() => ({ rows: [] as any[] })),
+      ]);
+      if (facility.rowCount !== 1) {
+        res.status(404).json({ success: false, message: "Hospital facility not found" });
+        return;
+      }
+      res.json({
+        success: true,
+        data: {
+          profile: facility.rows[0],
+          departments: departments.rows,
+          specialties: specialties.rows,
+          published_details: publishedDetails.rows,
+          regulatory_verification: regulatoryInfo.rows[0] ?? null,
+        },
+      });
+    } catch {
+      res.status(500).json({ success: false, message: "Unable to load hospital profile" });
+    }
+  },
+);
 
 router.put("/profile", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
   const parsed = facilityProfileSchema.safeParse(req.body);
-  if (!parsed.success) { res.status(400).json({ success: false, message: "Invalid hospital profile", errors: parsed.error.issues }); return; }
+  if (!parsed.success) {
+    res.status(400).json({ success: false, message: "Invalid hospital profile", errors: parsed.error.issues });
+    return;
+  }
   const data = parsed.data;
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
     const current = await client.query(
-      `SELECT facility_id FROM sehatlink.healthcare_facility
-       WHERE facility_id = $1 AND is_mock = true FOR UPDATE`,
-      [req.staff!.facility_id]
+      `SELECT facility_id, facility_name, verification_status
+       FROM sehatlink.healthcare_facility
+       WHERE facility_id = $1 AND is_mock = $2 FOR UPDATE`,
+      [req.staff!.facility_id, isMockMode()],
     );
     if (!current.rowCount) {
       await client.query("ROLLBACK");
-      res.status(403).json({ success: false, message: "This facility is not a mock facility and cannot be edited from the development portal" });
+      res.status(403).json({
+        success: false,
+        message: "This facility cannot be edited in the current data mode",
+      });
       return;
     }
-    const updated = await client.query(
-      `UPDATE sehatlink.healthcare_facility SET
-         facility_name = $1, facility_type = $2, ownership = $3,
-         country = $4, province = $5, city = $6, district = $7,
-         area = $8, address = $9, phone = $10, email = $11, website = $12,
-         latitude = $13, longitude = $14,
-         location = CASE WHEN $13::double precision IS NULL OR $14::double precision IS NULL THEN NULL
-                         ELSE ST_SetSRID(ST_MakePoint($14, $13), 4326)::geography END,
-         published_specialties = $15, published_emergency = $16,
-         published_timings = $17, updated_at = NOW()
-       WHERE facility_id = $18 AND is_mock = true
-       RETURNING facility_id, facility_name, facility_type, ownership, country,
-         province, city, district, area, address, phone, email, website,
-         latitude, longitude, published_specialties, published_emergency,
-         published_timings, verification_status, location_verification,
-         last_checked, is_mock AS can_manage`,
-      [data.facility_name, data.facility_type, data.ownership || null,
-       data.country || "Pakistan", data.province || null, data.city || null,
-       data.district || null, data.area || null, data.address || null,
-       data.phone || null, data.email || null, data.website || null,
-       data.latitude, data.longitude, data.published_specialties || null,
-       data.published_emergency || null, data.published_timings || null,
-       req.staff!.facility_id]
-    );
+    const existingRow = current.rows[0];
+    if (
+      String(existingRow.verification_status || "").toLowerCase().startsWith("verified") &&
+      data.facility_name !== existingRow.facility_name
+    ) {
+      await client.query("ROLLBACK");
+      res.status(409).json({
+        success: false,
+        message: "Verified official facility names are locked to preserve regulatory verification integrity.",
+      });
+      return;
+    }
+
+    const updated = await client
+      .query(
+        `UPDATE sehatlink.healthcare_facility SET
+           facility_name = $1, facility_type = $2, ownership = $3,
+           country = $4, province = $5, city = $6, district = $7,
+           area = $8, address = $9, phone = $10, email = $11, website = $12,
+           latitude = $13, longitude = $14,
+           location = CASE WHEN $13::double precision IS NULL OR $14::double precision IS NULL THEN NULL
+                           ELSE ST_SetSRID(ST_MakePoint($14, $13), 4326)::geography END,
+           published_specialties = $15, published_emergency = $16,
+           published_timings = $17, description = $18, updated_at = NOW()
+         WHERE facility_id = $19 AND is_mock = $20
+         RETURNING facility_id, facility_name, facility_type, ownership, country,
+           province, city, district, area, address, phone, email, website, description,
+           (logo_blob_reference IS NOT NULL) AS has_logo,
+           latitude, longitude, published_specialties, published_emergency,
+           published_timings, verification_status, location_verification,
+           last_checked, updated_at, (is_mock = $20) AS can_manage`,
+        [
+          data.facility_name,
+          data.facility_type,
+          data.ownership || null,
+          data.country || "Pakistan",
+          data.province || null,
+          data.city || null,
+          data.district || null,
+          data.area || null,
+          data.address || null,
+          data.phone || null,
+          data.email || null,
+          data.website || null,
+          data.latitude,
+          data.longitude,
+          data.published_specialties || null,
+          data.published_emergency || null,
+          data.published_timings || null,
+          data.description ?? null,
+          req.staff!.facility_id,
+          isMockMode(),
+        ],
+      )
+      .catch(async (err: any) => {
+        if (err?.code !== "42703") throw err;
+        return client.query(
+          `UPDATE sehatlink.healthcare_facility SET
+             facility_name = $1, facility_type = $2, ownership = $3,
+             country = $4, province = $5, city = $6, district = $7,
+             area = $8, address = $9, phone = $10, email = $11, website = $12,
+             latitude = $13, longitude = $14,
+             location = CASE WHEN $13::double precision IS NULL OR $14::double precision IS NULL THEN NULL
+                             ELSE ST_SetSRID(ST_MakePoint($14, $13), 4326)::geography END,
+             published_specialties = $15, published_emergency = $16,
+             published_timings = $17, updated_at = NOW()
+           WHERE facility_id = $18 AND is_mock = $19
+           RETURNING facility_id, facility_name, facility_type, ownership, country,
+             province, city, district, area, address, phone, email, website,
+             latitude, longitude, published_specialties, published_emergency,
+             published_timings, verification_status, location_verification,
+             last_checked, updated_at, (is_mock = $19) AS can_manage`,
+          [
+            data.facility_name,
+            data.facility_type,
+            data.ownership || null,
+            data.country || "Pakistan",
+            data.province || null,
+            data.city || null,
+            data.district || null,
+            data.area || null,
+            data.address || null,
+            data.phone || null,
+            data.email || null,
+            data.website || null,
+            data.latitude,
+            data.longitude,
+            data.published_specialties || null,
+            data.published_emergency || null,
+            data.published_timings || null,
+            req.staff!.facility_id,
+            isMockMode(),
+          ],
+        );
+      });
+
     await client.query(
       `INSERT INTO sehatlink.audit_log (actor_user_id, action, entity_type, entity_id, outcome, is_mock)
-       VALUES ($1, 'UPDATE_HOSPITAL_PROFILE', 'HEALTHCARE_FACILITY', $2, 'Success', true)`,
-      [req.user!.user_id, req.staff!.facility_id]
+       VALUES ($1, 'UPDATE_HOSPITAL_PROFILE', 'HEALTHCARE_FACILITY', $2, 'Success', $3)`,
+      [req.user!.user_id, req.staff!.facility_id, isMockMode()],
     );
     await client.query("COMMIT");
     res.json({ success: true, data: updated.rows[0] });
@@ -929,146 +1709,389 @@ router.put("/profile", authenticate, requireHospitalStaff, requireHospitalAdmin,
     await client.query("ROLLBACK").catch(() => undefined);
     console.error("Hospital profile update failed");
     res.status(500).json({ success: false, message: "Unable to update hospital profile" });
-  } finally { client.release(); }
+  } finally {
+    client.release();
+  }
 });
 
-router.get("/profile/specialties/catalog", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
-  try {
-    const result = await pool.query(
-      `SELECT s.specialty_id, s.specialty_name, s.description
-       FROM sehatlink.specialty s
-       WHERE NOT EXISTS (SELECT 1 FROM sehatlink.facility_specialty fs WHERE fs.facility_id = $1 AND fs.specialty_id = s.specialty_id)
-       ORDER BY s.specialty_name`,
-      [req.staff!.facility_id]
-    );
-    res.json({ success: true, total: result.rowCount, data: result.rows });
-  } catch { res.status(500).json({ success: false, message: "Unable to load specialty catalog" }); }
-});
+const logoUploadMiddleware = raw({ type: ["image/jpeg", "image/png"], limit: "2mb" });
+
+router.post(
+  "/profile/logo",
+  authenticate,
+  requireHospitalStaff,
+  requireHospitalAdmin,
+  logoUploadMiddleware,
+  async (req: HospitalRequest, res) => {
+    const contentType = req.header("content-type")?.split(";")[0].trim().toLowerCase() ?? "";
+    const bytes = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (!validateLogoFile(bytes, contentType)) {
+      res.status(400).json({ success: false, message: "Upload a valid JPEG or PNG logo up to 2 MB." });
+      return;
+    }
+    let newRef: string | undefined;
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const current = await client.query(
+        `SELECT logo_blob_reference FROM sehatlink.healthcare_facility
+         WHERE facility_id = $1 AND is_mock = $2 FOR UPDATE`,
+        [req.staff!.facility_id, isMockMode()],
+      );
+      if (!current.rowCount) {
+        await client.query("ROLLBACK");
+        res.status(403).json({ success: false, message: "This facility cannot be edited in the current data mode." });
+        return;
+      }
+      const previousRef = current.rows[0].logo_blob_reference as string | null;
+      newRef = await uploadHospitalLogo(bytes, contentType);
+      await client.query(
+        `UPDATE sehatlink.healthcare_facility SET logo_blob_reference = $1, updated_at = NOW() WHERE facility_id = $2`,
+        [newRef, req.staff!.facility_id],
+      );
+      await client.query(
+        `INSERT INTO sehatlink.audit_log (actor_user_id, action, entity_type, entity_id, outcome, is_mock)
+         VALUES ($1, 'UPDATE_HOSPITAL_LOGO', 'HEALTHCARE_FACILITY', $2, 'Success', $3)`,
+        [req.user!.user_id, req.staff!.facility_id, isMockMode()],
+      );
+      await client.query("COMMIT");
+      if (previousRef) await deleteHospitalLogo(previousRef).catch(() => undefined);
+      res.status(201).json({ success: true, data: { has_logo: true } });
+    } catch (error: any) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      if (newRef) await deleteHospitalLogo(newRef).catch(() => undefined);
+      if (error?.code === "42703") {
+        res.status(503).json({ success: false, message: "Apply migration 003_hospital_administration_ops.sql to store facility logos." });
+        return;
+      }
+      console.error("Hospital logo upload failed", safeBlobErrorCode(error));
+      res.status(/not configured|public access/i.test(String(error?.message)) ? 503 : 500).json({
+        success: false,
+        message: /not configured|public access/i.test(String(error?.message))
+          ? "Private Azure Blob storage is not configured."
+          : "Unable to upload hospital logo.",
+      });
+    } finally {
+      client.release();
+    }
+  },
+);
+
+router.get(
+  "/profile/logo",
+  authenticate,
+  requireHospitalStaff,
+  requireHospitalPermission("PROFILE_VIEW"),
+  async (req: HospitalRequest, res) => {
+    try {
+      const found = await pool.query(
+        `SELECT logo_blob_reference FROM sehatlink.healthcare_facility WHERE facility_id = $1`,
+        [req.staff!.facility_id],
+      );
+      const ref = found.rows[0]?.logo_blob_reference as string | null | undefined;
+      if (!ref) {
+        res.status(404).json({ success: false, message: "No logo uploaded for this facility." });
+        return;
+      }
+      const logo = await readHospitalLogo(ref);
+      res.setHeader("Content-Type", logo.contentType);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.send(logo.bytes);
+    } catch (error: any) {
+      if (error?.code === "42703") {
+        res.status(404).json({ success: false, message: "No logo uploaded for this facility." });
+        return;
+      }
+      res.status(502).json({ success: false, message: "Unable to load hospital logo." });
+    }
+  },
+);
+
+router.get(
+  "/profile/specialties/catalog",
+  authenticate,
+  requireHospitalStaff,
+  requireHospitalPermission("PROFILE_VIEW", "DOCTORS_VIEW", "DOCTORS_MANAGE"),
+  async (req: HospitalRequest, res) => {
+    try {
+      const result = await pool.query(
+        `SELECT s.specialty_id, s.specialty_name, s.description
+         FROM sehatlink.specialty s
+         WHERE NOT EXISTS (SELECT 1 FROM sehatlink.facility_specialty fs WHERE fs.facility_id = $1 AND fs.specialty_id = s.specialty_id)
+         ORDER BY s.specialty_name`,
+        [req.staff!.facility_id],
+      );
+      res.json({ success: true, total: result.rowCount, data: result.rows });
+    } catch {
+      res.status(500).json({ success: false, message: "Unable to load specialty catalog" });
+    }
+  },
+);
 
 router.post("/profile/specialties", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
   const parsed = z.object({ specialty_id: z.number().int().positive() }).strict().safeParse(req.body);
-  if (!parsed.success) { res.status(400).json({ success: false, message: "Invalid specialty association" }); return; }
+  if (!parsed.success) {
+    res.status(400).json({ success: false, message: "Invalid specialty association" });
+    return;
+  }
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
     const specialty = await client.query("SELECT specialty_id FROM sehatlink.specialty WHERE specialty_id = $1 FOR SHARE", [parsed.data.specialty_id]);
-    if (!specialty.rowCount) { await client.query("ROLLBACK"); res.status(404).json({ success: false, message: "Specialty catalog item not found" }); return; }
-    const exists = await client.query("SELECT 1 FROM sehatlink.facility_specialty WHERE facility_id = $1 AND specialty_id = $2", [req.staff!.facility_id, parsed.data.specialty_id]);
-    if (exists.rowCount) { await client.query("ROLLBACK"); res.status(409).json({ success: false, message: "Specialty is already associated with this hospital" }); return; }
+    if (!specialty.rowCount) {
+      await client.query("ROLLBACK");
+      res.status(404).json({ success: false, message: "Specialty catalog item not found" });
+      return;
+    }
+    const exists = await client.query("SELECT 1 FROM sehatlink.facility_specialty WHERE facility_id = $1 AND specialty_id = $2", [
+      req.staff!.facility_id,
+      parsed.data.specialty_id,
+    ]);
+    if (exists.rowCount) {
+      await client.query("ROLLBACK");
+      res.status(409).json({ success: false, message: "Specialty is already associated with this hospital" });
+      return;
+    }
     const association = await client.query(
       `INSERT INTO sehatlink.facility_specialty (facility_id, specialty_id, verification_status, is_mock)
-       VALUES ($1, $2, 'Pending', true) RETURNING facility_id, specialty_id, verification_status, is_mock`,
-      [req.staff!.facility_id, parsed.data.specialty_id]
+       VALUES ($1, $2, 'Pending', $3) RETURNING facility_id, specialty_id, verification_status, is_mock`,
+      [req.staff!.facility_id, parsed.data.specialty_id, isMockMode()],
     );
-    await client.query(`INSERT INTO sehatlink.audit_log (actor_user_id, action, entity_type, entity_id, outcome, is_mock) VALUES ($1, 'ADD_FACILITY_SPECIALTY', 'SPECIALTY', $2, 'Success', true)`, [req.user!.user_id, String(parsed.data.specialty_id)]);
+    await client.query(
+      `INSERT INTO sehatlink.audit_log (actor_user_id, action, entity_type, entity_id, outcome, is_mock) VALUES ($1, 'ADD_FACILITY_SPECIALTY', 'SPECIALTY', $2, 'Success', $3)`,
+      [req.user!.user_id, String(parsed.data.specialty_id), isMockMode()],
+    );
     await client.query("COMMIT");
     res.status(201).json({ success: true, data: association.rows[0] });
   } catch {
     await client.query("ROLLBACK").catch(() => undefined);
     console.error("Facility specialty association failed");
     res.status(500).json({ success: false, message: "Unable to add specialty" });
-  } finally { client.release(); }
+  } finally {
+    client.release();
+  }
 });
 
 router.delete("/profile/specialties/:id", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
   const id = Number(req.params.id);
-  if (!Number.isSafeInteger(id) || id <= 0) { res.status(400).json({ success: false, message: "Invalid specialty ID" }); return; }
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    const inUse = await client.query("SELECT 1 FROM sehatlink.doctor WHERE facility_id = $1 AND specialty_id = $2 LIMIT 1", [req.staff!.facility_id, id]);
-    if (inUse.rowCount) { await client.query("ROLLBACK"); res.status(409).json({ success: false, message: "This specialty is assigned to one or more doctors. Update those doctor profiles first." }); return; }
-    const removed = await client.query(
-      `DELETE FROM sehatlink.facility_specialty WHERE facility_id = $1 AND specialty_id = $2 AND is_mock = true RETURNING specialty_id`,
-      [req.staff!.facility_id, id]
-    );
-    if (!removed.rowCount) { await client.query("ROLLBACK"); res.status(404).json({ success: false, message: "Removable specialty association not found" }); return; }
-    await client.query(`INSERT INTO sehatlink.audit_log (actor_user_id, action, entity_type, entity_id, outcome, is_mock) VALUES ($1, 'REMOVE_FACILITY_SPECIALTY', 'SPECIALTY', $2, 'Success', true)`, [req.user!.user_id, String(id)]);
-    await client.query("COMMIT");
-    res.json({ success: true, message: "Specialty removed from this hospital" });
-  } catch {
-    await client.query("ROLLBACK").catch(() => undefined);
-    res.status(500).json({ success: false, message: "Unable to remove specialty" });
-  } finally { client.release(); }
-});
-
-const operationalReportSchema = z.object({
-  service_id: z.number().int().positive().nullable().optional(),
-  operational_status: z.enum(["Available", "Limited", "Under Pressure", "Unavailable", "Unknown"]),
-  total_capacity: z.number().int().min(0).nullable(),
-  available_capacity: z.number().int().min(0).nullable(),
-  last_updated: z.iso.datetime({ offset: true }).optional(),
-  source_url: httpSourceUrl.optional(),
-  notes: z.string().trim().max(5000).nullable().optional(),
-}).strict().refine(data => data.total_capacity === null || data.available_capacity === null || data.available_capacity <= data.total_capacity, {
-  message: "Available capacity cannot exceed total capacity", path: ["available_capacity"],
-});
-
-router.get("/operations", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
-  try {
-    const result = await pool.query(
-      `SELECT oi.operational_id, oi.facility_id, oi.service_id, s.service_name,
-              oi.operational_status, oi.total_capacity, oi.available_capacity,
-              oi.updated_by, u.full_name AS updated_by_name, oi.source_url,
-              oi.verification_status, oi.last_updated, oi.notes, oi.is_mock
-       FROM sehatlink.hospital_operational_info oi
-       LEFT JOIN sehatlink.service s ON s.service_id = oi.service_id
-       LEFT JOIN sehatlink.hospital_staff hs ON hs.staff_id = oi.updated_by
-       LEFT JOIN sehatlink.app_user u ON u.user_id = hs.user_id
-       WHERE oi.facility_id = $1
-       ORDER BY oi.last_updated DESC NULLS LAST, oi.operational_id DESC`,
-      [req.staff!.facility_id]
-    );
-    res.json({ success: true, total: result.rowCount, data: result.rows });
-  } catch { res.status(500).json({ success: false, message: "Unable to fetch operational reports" }); }
-});
-
-router.post("/operations", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
-  const parsed = operationalReportSchema.safeParse(req.body);
-  if (!parsed.success) { res.status(400).json({ success: false, message: "Invalid operational report", errors: parsed.error.issues }); return; }
-  const data = parsed.data;
-  if (data.last_updated && new Date(data.last_updated).getTime() > Date.now() + 5 * 60 * 1000) {
-    res.status(400).json({ success: false, message: "Reporting time cannot be in the future" });
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    res.status(400).json({ success: false, message: "Invalid specialty ID" });
     return;
   }
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    if (data.service_id != null) {
-      const service = await client.query(
-        `SELECT 1 FROM sehatlink.facility_service
-         WHERE facility_id = $1 AND service_id = $2 AND is_mock = true FOR SHARE`,
-        [req.staff!.facility_id, data.service_id]
-      );
-      if (!service.rowCount) { await client.query("ROLLBACK"); res.status(400).json({ success: false, message: "Service is not an editable association at your hospital" }); return; }
+    const inUse = await client.query("SELECT 1 FROM sehatlink.doctor WHERE facility_id = $1 AND specialty_id = $2 LIMIT 1", [
+      req.staff!.facility_id,
+      id,
+    ]);
+    if (inUse.rowCount) {
+      await client.query("ROLLBACK");
+      res.status(409).json({ success: false, message: "This specialty is assigned to one or more doctors. Update those doctor profiles first." });
+      return;
     }
-    const inserted = await client.query(
-      `INSERT INTO sehatlink.hospital_operational_info
-         (facility_id, service_id, operational_status, total_capacity,
-          available_capacity, updated_by, source_url, verification_status,
-          last_updated, notes, is_mock)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'Pending', COALESCE($8::timestamptz, NOW()), $9, true)
-       RETURNING operational_id, facility_id, service_id, operational_status,
-         total_capacity, available_capacity, updated_by, source_url,
-         verification_status, last_updated, notes, is_mock`,
-      [req.staff!.facility_id, data.service_id ?? null, data.operational_status,
-       data.total_capacity, data.available_capacity, req.staff!.staff_id,
-       data.source_url || null, data.last_updated ?? null, data.notes ?? null]
+    const removed = await client.query(
+      `DELETE FROM sehatlink.facility_specialty WHERE facility_id = $1 AND specialty_id = $2 AND is_mock = $3 RETURNING specialty_id`,
+      [req.staff!.facility_id, id, isMockMode()],
     );
-    const report = inserted.rows[0];
+    if (!removed.rowCount) {
+      await client.query("ROLLBACK");
+      res.status(404).json({ success: false, message: "Removable specialty association not found" });
+      return;
+    }
     await client.query(
-      `INSERT INTO sehatlink.audit_log (actor_user_id, action, entity_type, entity_id, outcome, is_mock)
-       VALUES ($1, 'CREATE_OPERATIONAL_REPORT', 'HOSPITAL_OPERATIONAL_INFO', $2, 'Success', true)`,
-      [req.user!.user_id, String(report.operational_id)]
+      `INSERT INTO sehatlink.audit_log (actor_user_id, action, entity_type, entity_id, outcome, is_mock) VALUES ($1, 'REMOVE_FACILITY_SPECIALTY', 'SPECIALTY', $2, 'Success', $3)`,
+      [req.user!.user_id, String(id), isMockMode()],
     );
     await client.query("COMMIT");
-    res.status(201).json({ success: true, data: report });
+    res.json({ success: true, message: "Specialty removed from this hospital" });
   } catch {
     await client.query("ROLLBACK").catch(() => undefined);
-    console.error("Hospital operational report creation failed");
-    res.status(500).json({ success: false, message: "Unable to submit operational report" });
-  } finally { client.release(); }
+    res.status(500).json({ success: false, message: "Unable to remove specialty" });
+  } finally {
+    client.release();
+  }
 });
+
+router.get(
+  "/operations",
+  authenticate,
+  requireHospitalStaff,
+  requireHospitalPermission("OPERATIONS_VIEW", "OPERATIONS_MANAGE", "PROFILE_VIEW"),
+  async (req: HospitalRequest, res) => {
+    try {
+      const result = await pool
+        .query(
+          `SELECT oi.operational_id, oi.facility_id, oi.service_id, s.service_name,
+                  oi.operational_status, oi.emergency_status,
+                  oi.total_capacity, oi.occupied_beds, oi.available_capacity,
+                  oi.general_ward_total, oi.general_ward_available,
+                  oi.icu_total, oi.icu_available,
+                  oi.emergency_beds_total, oi.emergency_beds_available,
+                  oi.operating_hours, oi.emergency_operating_hours,
+                  oi.updated_by, u.full_name AS updated_by_name, oi.source_url,
+                  oi.verification_status, oi.last_updated, oi.notes, oi.is_mock
+           FROM sehatlink.hospital_operational_info oi
+           LEFT JOIN sehatlink.service s ON s.service_id = oi.service_id
+           LEFT JOIN sehatlink.hospital_staff hs ON hs.staff_id = oi.updated_by
+           LEFT JOIN sehatlink.app_user u ON u.user_id = hs.user_id
+           WHERE oi.facility_id = $1
+           ORDER BY oi.last_updated DESC NULLS LAST, oi.operational_id DESC`,
+          [req.staff!.facility_id],
+        )
+        .catch(async (err: any) => {
+          if (err?.code !== "42703") throw err;
+          return pool.query(
+            `SELECT oi.operational_id, oi.facility_id, oi.service_id, s.service_name,
+                    oi.operational_status, oi.total_capacity, oi.available_capacity,
+                    oi.updated_by, u.full_name AS updated_by_name, oi.source_url,
+                    oi.verification_status, oi.last_updated, oi.notes, oi.is_mock
+             FROM sehatlink.hospital_operational_info oi
+             LEFT JOIN sehatlink.service s ON s.service_id = oi.service_id
+             LEFT JOIN sehatlink.hospital_staff hs ON hs.staff_id = oi.updated_by
+             LEFT JOIN sehatlink.app_user u ON u.user_id = hs.user_id
+             WHERE oi.facility_id = $1
+             ORDER BY oi.last_updated DESC NULLS LAST, oi.operational_id DESC`,
+            [req.staff!.facility_id],
+          );
+        });
+
+      const rows = result.rows.map(row => ({
+        ...row,
+        is_stale: isReportStale(row.last_updated),
+      }));
+      res.json({
+        success: true,
+        total: rows.length,
+        stale_after_hours: operationalStaleHours(),
+        data: rows,
+      });
+    } catch {
+      res.status(500).json({ success: false, message: "Unable to fetch operational reports" });
+    }
+  },
+);
+
+router.post(
+  "/operations",
+  authenticate,
+  requireHospitalStaff,
+  requireHospitalPermission("OPERATIONS_MANAGE"),
+  async (req: HospitalRequest, res) => {
+    const parsed = operationalReportInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ success: false, message: "Invalid operational report", errors: parsed.error.issues });
+      return;
+    }
+    const data = parsed.data;
+    if (data.last_updated && new Date(data.last_updated).getTime() > Date.now() + 5 * 60 * 1000) {
+      res.status(400).json({ success: false, message: "Reporting time cannot be in the future" });
+      return;
+    }
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      if (data.service_id != null) {
+        const service = await client.query(
+          `SELECT 1 FROM sehatlink.facility_service
+           WHERE facility_id = $1 AND service_id = $2 AND is_mock = $3 FOR SHARE`,
+          [req.staff!.facility_id, data.service_id, isMockMode()],
+        );
+        if (!service.rowCount) {
+          await client.query("ROLLBACK");
+          res.status(400).json({ success: false, message: "Service is not an editable association at your hospital" });
+          return;
+        }
+      }
+
+      const inserted = await client
+        .query(
+          `INSERT INTO sehatlink.hospital_operational_info
+             (facility_id, service_id, operational_status, emergency_status,
+              total_capacity, occupied_beds, available_capacity,
+              general_ward_total, general_ward_available,
+              icu_total, icu_available,
+              emergency_beds_total, emergency_beds_available,
+              operating_hours, emergency_operating_hours,
+              updated_by, source_url, verification_status,
+              last_updated, notes, is_mock)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 'Pending', COALESCE($18::timestamptz, NOW()), $19, $20)
+           RETURNING operational_id, facility_id, service_id, operational_status, emergency_status,
+             total_capacity, occupied_beds, available_capacity,
+             general_ward_total, general_ward_available,
+             icu_total, icu_available,
+             emergency_beds_total, emergency_beds_available,
+             operating_hours, emergency_operating_hours,
+             updated_by, source_url, verification_status, last_updated, notes, is_mock`,
+          [
+            req.staff!.facility_id,
+            data.service_id,
+            data.operational_status,
+            data.emergency_status,
+            data.total_capacity,
+            data.occupied_beds,
+            data.available_capacity,
+            data.general_ward_total,
+            data.general_ward_available,
+            data.icu_total,
+            data.icu_available,
+            data.emergency_beds_total,
+            data.emergency_beds_available,
+            data.operating_hours,
+            data.emergency_operating_hours,
+            req.staff!.staff_id,
+            data.source_url,
+            data.last_updated ?? null,
+            data.notes,
+            isMockMode(),
+          ],
+        )
+        .catch(async (err: any) => {
+          if (err?.code !== "42703") throw err;
+          return client.query(
+            `INSERT INTO sehatlink.hospital_operational_info
+               (facility_id, service_id, operational_status, total_capacity,
+                available_capacity, updated_by, source_url, verification_status,
+                last_updated, notes, is_mock)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'Pending', COALESCE($8::timestamptz, NOW()), $9, $10)
+             RETURNING operational_id, facility_id, service_id, operational_status,
+               total_capacity, available_capacity, updated_by, source_url,
+               verification_status, last_updated, notes, is_mock`,
+            [
+              req.staff!.facility_id,
+              data.service_id,
+              data.operational_status,
+              data.total_capacity,
+              data.available_capacity,
+              req.staff!.staff_id,
+              data.source_url,
+              data.last_updated ?? null,
+              data.notes,
+              isMockMode(),
+            ],
+          );
+        });
+
+      const report = {
+        ...inserted.rows[0],
+        is_stale: isReportStale(inserted.rows[0].last_updated),
+      };
+      await client.query(
+        `INSERT INTO sehatlink.audit_log (actor_user_id, action, entity_type, entity_id, outcome, is_mock)
+         VALUES ($1, 'CREATE_OPERATIONAL_REPORT', 'HOSPITAL_OPERATIONAL_INFO', $2, 'Success', $3)`,
+        [req.user!.user_id, String(report.operational_id), isMockMode()],
+      );
+      await client.query("COMMIT");
+      res.status(201).json({ success: true, data: report });
+    } catch {
+      await client.query("ROLLBACK").catch(() => undefined);
+      console.error("Hospital operational report creation failed");
+      res.status(500).json({ success: false, message: "Unable to submit operational report" });
+    } finally {
+      client.release();
+    }
+  },
+);
 
 // Upload a hospital-authored record for a patient with a verified facility link.
 // This raw binary endpoint accepts metadata in query parameters and the original

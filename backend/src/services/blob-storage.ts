@@ -73,6 +73,44 @@ export async function deleteHospitalApplicationDocument(reference: string) {
   await container.getBlobClient(reference).deleteIfExists({ deleteSnapshots: "include" });
 }
 
+export const HOSPITAL_LOGO_PREFIX = "hospital-logos";
+const logoTypes = new Set(["image/jpeg", "image/png"]);
+const maxLogoBytes = 2 * 1024 * 1024;
+
+export function validateLogoFile(bytes: Buffer, contentType: string) {
+  return logoTypes.has(contentType) && bytes.length > 0 && bytes.length <= maxLogoBytes && validateFile(bytes, contentType);
+}
+
+export async function uploadHospitalLogo(bytes: Buffer, contentType: string) {
+  if (!validateLogoFile(bytes, contentType)) throw new Error("Invalid hospital logo image");
+  const reference = `${HOSPITAL_LOGO_PREFIX}/${randomUUID()}`;
+  const container = await getPrivateContainer();
+  await container.getBlockBlobClient(reference).uploadData(bytes, {
+    conditions: { ifNoneMatch: "*" },
+    blobHTTPHeaders: { blobContentType: contentType, blobCacheControl: "no-store" },
+  });
+  return reference;
+}
+
+export async function readHospitalLogo(reference: string) {
+  assertReference(reference, HOSPITAL_LOGO_PREFIX);
+  const container = await getPrivateContainer();
+  const blob = container.getBlobClient(reference);
+  const properties = await blob.getProperties();
+  if (!properties.contentLength || properties.contentLength > maxLogoBytes) throw new Error("Stored logo exceeds size limit");
+  const contentType = (properties.contentType || "").split(";")[0].trim().toLowerCase();
+  if (!logoTypes.has(contentType)) throw new Error("Stored logo content type is not allowed");
+  const bytes = await blob.downloadToBuffer(0, properties.contentLength);
+  if (bytes.length !== properties.contentLength || !validateLogoFile(bytes, contentType)) throw new Error("Stored logo failed integrity validation");
+  return { bytes, contentType };
+}
+
+export async function deleteHospitalLogo(reference: string) {
+  assertReference(reference, HOSPITAL_LOGO_PREFIX);
+  const container = await getPrivateContainer();
+  await container.getBlobClient(reference).deleteIfExists({ deleteSnapshots: "include" });
+}
+
 export function validateFile(file: Buffer, contentType: string) {
   if (!allowedTypes.has(contentType) || file.length === 0 || file.length > maxBytes) return false;
   if (contentType === "application/pdf") return file.subarray(0, 5).toString("ascii") === "%PDF-";

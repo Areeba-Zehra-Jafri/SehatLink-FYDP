@@ -412,6 +412,81 @@ router.post("/invitations/activate", rateLimit(10, 15 * 60 * 1000, "invite-activ
   } finally { client.release(); }
 });
 
+/* ---------- Hospital staff invitation: inspect and activate ---------- */
+
+const staffInviteSelect = `SELECT si.invitation_id,si.staff_id,si.facility_id,si.invited_email,si.expires_at,
+    hs.user_id,hs.designation,hs.employee_code,u.full_name,u.phone,u.is_active,f.facility_name
+  FROM sehatlink.hospital_staff_invitation si
+  JOIN sehatlink.hospital_staff hs ON hs.staff_id=si.staff_id AND hs.facility_id=si.facility_id
+  JOIN sehatlink.app_user u ON u.user_id=hs.user_id
+  JOIN sehatlink.role r ON r.role_id=u.role_id
+  JOIN sehatlink.healthcare_facility f ON f.facility_id=si.facility_id
+  WHERE si.token_hash=$1 AND si.consumed_at IS NULL AND si.revoked_at IS NULL AND si.expires_at>NOW()
+    AND hs.is_authorized=true AND u.is_mock=$2 AND upper(r.role_name)='HOSPITAL_STAFF'`;
+
+router.post("/staff-invitations/inspect", rateLimit(30, 15 * 60 * 1000, "staff-invite-inspect"), async (req, res) => {
+  const parsed = z.object({ token: z.string().min(20).max(100) }).strict().safeParse(req.body);
+  if (!parsed.success) return res.status(404).json(INVALID_INVITE);
+  try {
+    const result = await pool.query(staffInviteSelect, [hashToken(parsed.data.token), isMockMode()]);
+    const row = result.rows[0];
+    if (!row) return res.status(404).json(INVALID_INVITE);
+    res.json({
+      success: true,
+      valid: true,
+      data: {
+        facility_name: row.facility_name,
+        full_name: row.full_name,
+        designation: row.designation,
+        employee_code: row.employee_code,
+        email: row.invited_email,
+        phone: row.phone,
+        expires_at: row.expires_at,
+      },
+    });
+  } catch (error: any) {
+    if (error?.code === "42P01") return res.status(503).json({ success: false, message: "Staff invitations require migration 003_hospital_administration_ops.sql." });
+    res.status(500).json({ success: false, message: "Unable to check the invitation." });
+  }
+});
+
+router.post("/staff-invitations/activate", rateLimit(10, 15 * 60 * 1000, "staff-invite-activate"), async (req, res) => {
+  const parsed = activateSchema.safeParse(req.body);
+  if (!parsed.success) return validationError(res, parsed.error.issues);
+  const data = parsed.data;
+  const passwordHash = await bcrypt.hash(data.password, 12);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const found = await client.query(`${staffInviteSelect} FOR UPDATE OF si, hs, u`, [hashToken(data.token), isMockMode()]);
+    const inv = found.rows[0];
+    if (!inv) { await client.query("ROLLBACK"); return res.status(404).json(INVALID_INVITE); }
+
+    await client.query(
+      `UPDATE sehatlink.app_user SET full_name=$1,phone=$2,password_hash=$3,is_active=true,updated_at=NOW() WHERE user_id=$4`,
+      [data.full_name, data.phone, passwordHash, inv.user_id],
+    );
+    await client.query(`UPDATE sehatlink.hospital_staff_invitation SET consumed_at=NOW() WHERE invitation_id=$1`, [inv.invitation_id]);
+    await client.query(`UPDATE sehatlink.auth_session SET revoked_at=NOW() WHERE user_id=$1 AND revoked_at IS NULL`, [inv.user_id]);
+    await client.query(
+      `INSERT INTO sehatlink.audit_log(actor_user_id,action,entity_type,entity_id,outcome,description,is_mock)
+       VALUES($1,'ACTIVATE_HOSPITAL_STAFF_INVITATION','HOSPITAL_STAFF',$2,'Success',$3,$4)`,
+      [inv.user_id, String(inv.staff_id), `facility ${inv.facility_id}`, isMockMode()],
+    );
+    await client.query("COMMIT");
+    res.status(201).json({
+      success: true,
+      message: "Your hospital staff account is now active. You can sign in to the portal.",
+      data: { facility_name: inv.facility_name },
+    });
+  } catch (error: any) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    if (error?.code === "42P01") return res.status(503).json({ success: false, message: "Staff invitations require migration 003_hospital_administration_ops.sql." });
+    console.error("Hospital staff activation failed", error?.code || "unknown");
+    res.status(500).json({ success: false, message: "Unable to activate the staff account." });
+  } finally { client.release(); }
+});
+
 /* ---------- JSON error handling for body-parser failures (oversized/malformed uploads) ---------- */
 router.use((error: any, _req: Request, res: Response, next: NextFunction) => {
   if (res.headersSent) return next(error);
