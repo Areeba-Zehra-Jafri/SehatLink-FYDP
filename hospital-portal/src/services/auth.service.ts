@@ -24,6 +24,7 @@ export type HospitalAssociation = {
   facility_name: string;
   designation: string;
   is_authorized: boolean;
+  permissions: string[];
 };
 
 export type HospitalSession = {

@@ -3,12 +3,13 @@ import { pool } from "../config/db";
 import { z } from "zod";
 import { randomBytes, randomUUID } from "node:crypto";
 import bcrypt from "bcryptjs";
-import { medicalRecordsContainer } from "../config/blob";
 import {
   deleteMedicalDocument,
   uploadMedicalDocument,
   validateMedicalDocument,
+  readMedicalDocument,
 } from "../services/medical-record-storage.service";
+import { authorizeHospitalRecord, writeMedicalRecordAudit } from "../services/medical-record-access.service";
 
 import {
   authenticate,
@@ -19,7 +20,6 @@ import {
 import {
   deleteHospitalLogo,
   readHospitalLogo,
-  readPrivateBlob,
   safeBlobErrorCode,
   uploadHospitalLogo,
   validateLogoFile,
@@ -27,6 +27,7 @@ import {
 import { emailOtpDeliveryMode } from "../services/email-delivery";
 import { hashToken, newOpaqueToken } from "../services/hospital-application";
 import { buildHospitalDashboard } from "../services/hospital-dashboard.service";
+import { doctorScheduleInputSchema as scheduleSchema, scheduleRange, schedulesOverlap } from "../services/hospital-schedules";
 import { isReportStale, operationalReportInputSchema, operationalStaleHours } from "../services/hospital-operations";
 import {
   HOSPITAL_PERMISSIONS,
@@ -47,10 +48,19 @@ router.use((_req,res,next)=>{res.setHeader("Cache-Control","no-store, private");
 router.use(csrfForCookieSessions);
 const patientLinkAttempts=new Map<string,{count:number;resetAt:number}>();
 
-const medicalUpload = raw({
-  type: ["application/pdf", "image/jpeg", "image/png"],
-  limit: "10mb",
-});
+const medicalUpload = (req: import("express").Request, res: Response, next: NextFunction) => {
+  raw({ type: ["application/pdf", "image/jpeg", "image/png"], limit: "10mb" })(req, res, (error: any) => {
+    if (error?.type === "entity.too.large") {
+      res.status(413).json({ success: false, message: "Document exceeds the 10 MB limit" });
+      return;
+    }
+    if (error) {
+      res.status(400).json({ success: false, message: "Unable to read the uploaded document" });
+      return;
+    }
+    next();
+  });
+};
 
 const medicalUploadMetadata = z.object({
   patient_id: z.coerce.number().int().positive(),
@@ -148,6 +158,7 @@ const staffUpdateSchema = z.object({
   designation: z.string().trim().min(2).max(150),
   employee_code: z.string().trim().min(1).max(50),
   department_id: z.number().int().positive().nullable().optional(),
+  permissions: permissionArraySchema.optional(),
 }).strict();
 
 const staffPermissionsUpdateSchema = z.object({
@@ -272,7 +283,7 @@ router.get(
 
 router.get("/dashboard", authenticate, requireHospitalStaff, async (req: HospitalRequest, res) => {
   try {
-    const dashboard = await buildHospitalDashboard(req.staff!.facility_id);
+    const dashboard = await buildHospitalDashboard(req.staff!.facility_id, req.staff!.permissions);
     if (!dashboard) {
       res.status(404).json({ success: false, message: "Hospital facility not found" });
       return;
@@ -636,6 +647,22 @@ router.patch("/staff/:id", authenticate, requireHospitalStaff, requireHospitalAd
       `UPDATE sehatlink.hospital_staff SET designation = $1, employee_code = $2, department_id = $3 WHERE staff_id = $4`,
       [data.designation, employeeCode, data.department_id ?? null, staffId],
     );
+    const normalizedPermissions = data.permissions === undefined ? undefined : normalizePermissions(data.permissions);
+    if (normalizedPermissions) {
+      if (String(target.rows[0].role_name || "").toUpperCase() !== "HOSPITAL_STAFF") {
+        await client.query("ROLLBACK");
+        res.status(400).json({ success: false, message: "Hospital administrator accounts retain full facility authority" });
+        return;
+      }
+      await client.query(`DELETE FROM sehatlink.hospital_staff_permission WHERE staff_id = $1`, [staffId]);
+      for (const perm of normalizedPermissions) {
+        await client.query(
+          `INSERT INTO sehatlink.hospital_staff_permission (staff_id, permission_key, granted_by)
+           VALUES ($1, $2, $3)`,
+          [staffId, perm, req.user!.user_id],
+        );
+      }
+    }
     await client.query(
       `INSERT INTO sehatlink.audit_log (actor_user_id, action, entity_type, entity_id, outcome, is_mock)
        VALUES ($1, 'UPDATE_HOSPITAL_STAFF', 'HOSPITAL_STAFF', $2, 'Success', $3)`,
@@ -652,12 +679,13 @@ router.patch("/staff/:id", authenticate, requireHospitalStaff, requireHospitalAd
         employee_code: employeeCode,
         department_id: data.department_id ?? null,
         department_name: departmentName,
+        ...(normalizedPermissions ? { permissions: normalizedPermissions } : {}),
       },
     });
   } catch (error: any) {
     await client.query("ROLLBACK").catch(() => undefined);
-    if (error?.code === "42703") {
-      res.status(503).json({ success: false, message: "Apply migration 003_hospital_administration_ops.sql to edit department assignments." });
+    if (error?.code === "42703" || error?.code === "42P01") {
+      res.status(503).json({ success: false, message: "Apply migration 003_hospital_administration_ops.sql to edit department assignments and staff permissions." });
       return;
     }
     res.status(500).json({ success: false, message: "Unable to update staff details" });
@@ -741,7 +769,7 @@ router.post("/staff/:id/invitation", authenticate, requireHospitalStaff, require
        JOIN sehatlink.role r ON r.role_id = u.role_id
        JOIN sehatlink.healthcare_facility f ON f.facility_id = hs.facility_id
        WHERE hs.staff_id = $1 AND hs.facility_id = $2 AND u.is_mock = $3
-         AND UPPER(r.role_name) = 'HOSPITAL_STAFF'
+         AND UPPER(r.role_name) = 'HOSPITAL_STAFF' AND u.is_active = false
        FOR UPDATE OF hs`,
       [staffId, req.staff!.facility_id, isMockMode()],
     );
@@ -801,6 +829,10 @@ router.patch("/staff/:id/status", authenticate, requireHospitalStaff, requireHos
   const parsed = staffStatusSchema.safeParse(req.body);
   if (!Number.isSafeInteger(staffId) || staffId <= 0 || !parsed.success) {
     res.status(400).json({ success: false, message: "Invalid staff status request" });
+    return;
+  }
+  if (parsed.data.is_active) {
+    res.status(400).json({ success: false, message: "Staff activation must use a valid single-use invitation. Issue a new invitation to reactivate this account." });
     return;
   }
   const client = await pool.connect();
@@ -1124,6 +1156,18 @@ router.delete("/departments/:id", authenticate, requireHospitalStaff, requireHos
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    // Clear staff assignments first so the composite facility/department FK
+    // can prevent direct deletion of an association that is still in use.
+    await client
+      .query(
+        `UPDATE sehatlink.hospital_staff
+         SET department_id = NULL
+         WHERE facility_id = $1 AND department_id = $2`,
+        [req.staff!.facility_id, departmentId],
+      )
+      .catch((err: any) => {
+        if (err?.code !== "42703") throw err;
+      });
     const removed = await client.query(
       `DELETE FROM sehatlink.facility_department
        WHERE facility_id = $1 AND department_id = $2 AND is_mock = $3
@@ -1135,14 +1179,6 @@ router.delete("/departments/:id", authenticate, requireHospitalStaff, requireHos
       res.status(404).json({ success: false, message: "Removable department association not found" });
       return;
     }
-    await client
-      .query(
-        `UPDATE sehatlink.hospital_staff SET department_id = NULL WHERE facility_id = $1 AND department_id = $2`,
-        [req.staff!.facility_id, departmentId],
-      )
-      .catch((err: any) => {
-        if (err?.code !== "42703") throw err;
-      });
     await client.query(
       `INSERT INTO sehatlink.audit_log
          (actor_user_id, action, entity_type, entity_id, outcome, is_mock)
@@ -1498,13 +1534,13 @@ router.get(
                     f.latitude, f.longitude,
                     f.published_specialties, f.published_emergency, f.published_timings,
                     f.verification_status, f.location_verification, f.last_checked, f.updated_at,
-                    (f.is_mock = $2) AS can_manage,
+                    (f.is_mock = $2 AND $3) AS can_manage,
                     d.location_status, d.total_departments, d.total_specialties,
                     d.total_services, d.total_doctors
              FROM sehatlink.healthcare_facility f
              LEFT JOIN sehatlink.vw_healthcare_discovery d ON d.facility_id = f.facility_id
              WHERE f.facility_id = $1`,
-            [req.staff!.facility_id, isMockMode()],
+            [req.staff!.facility_id, isMockMode(), req.staff!.is_admin],
           )
           .catch(async (err: any) => {
             if (err?.code !== "42703") throw err;
@@ -1515,13 +1551,13 @@ router.get(
                       f.latitude, f.longitude,
                       f.published_specialties, f.published_emergency, f.published_timings,
                       f.verification_status, f.location_verification, f.last_checked, f.updated_at,
-                      (f.is_mock = $2) AS can_manage,
+                      (f.is_mock = $2 AND $3) AS can_manage,
                       d.location_status, d.total_departments, d.total_specialties,
                       d.total_services, d.total_doctors
                FROM sehatlink.healthcare_facility f
                LEFT JOIN sehatlink.vw_healthcare_discovery d ON d.facility_id = f.facility_id
                WHERE f.facility_id = $1`,
-              [req.staff!.facility_id, isMockMode()],
+              [req.staff!.facility_id, isMockMode(), req.staff!.is_admin],
             );
           }),
         pool.query(
@@ -1935,9 +1971,9 @@ router.get(
            LEFT JOIN sehatlink.service s ON s.service_id = oi.service_id
            LEFT JOIN sehatlink.hospital_staff hs ON hs.staff_id = oi.updated_by
            LEFT JOIN sehatlink.app_user u ON u.user_id = hs.user_id
-           WHERE oi.facility_id = $1
+           WHERE oi.facility_id = $1 AND oi.is_mock = $2
            ORDER BY oi.last_updated DESC NULLS LAST, oi.operational_id DESC`,
-          [req.staff!.facility_id],
+          [req.staff!.facility_id, isMockMode()],
         )
         .catch(async (err: any) => {
           if (err?.code !== "42703") throw err;
@@ -1950,9 +1986,9 @@ router.get(
              LEFT JOIN sehatlink.service s ON s.service_id = oi.service_id
              LEFT JOIN sehatlink.hospital_staff hs ON hs.staff_id = oi.updated_by
              LEFT JOIN sehatlink.app_user u ON u.user_id = hs.user_id
-             WHERE oi.facility_id = $1
+             WHERE oi.facility_id = $1 AND oi.is_mock = $2
              ORDER BY oi.last_updated DESC NULLS LAST, oi.operational_id DESC`,
-            [req.staff!.facility_id],
+            [req.staff!.facility_id, isMockMode()],
           );
         });
 
@@ -2093,292 +2129,330 @@ router.post(
   },
 );
 
-// Upload a hospital-authored record for a patient with a verified facility link.
-// This raw binary endpoint accepts metadata in query parameters and the original
-// filename in X-File-Name; Blob names and storage URLs are never returned.
-router.post(
-  "/records/upload",
-  authenticate,
-  requireHospitalStaff,
-  medicalUpload,
-  async (req: HospitalRequest, res) => {
-    const parsed = medicalUploadMetadata.safeParse(req.query);
-    const contentType = req.header("content-type")?.split(";")[0].trim().toLowerCase() ?? "";
-    const originalName = req.header("x-file-name")?.trim() ?? "";
-    const safeName = originalName.split(/[\\/]/).pop() ?? "";
-    const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+const recordFilters = z.object({
+  patient_id: z.coerce.number().int().positive().optional(),
+  record_category: z.enum(["Prescription", "Lab Report", "Medical Report", "Discharge Summary", "Other"]).optional(),
+  from: z.iso.date().optional(),
+  to: z.iso.date().optional(),
+}).strict().refine(value => !value.from || !value.to || value.from <= value.to, {
+  message: "Start date must not be after end date",
+  path: ["from"],
+});
 
-    if (!parsed.success || !safeName || safeName.length > 250 || /[\r\n\0]/.test(safeName) || !buffer.length) {
-      res.status(400).json({ success: false, message: "Invalid upload metadata or missing document" });
-      return;
-    }
-    if (buffer.length > 10 * 1024 * 1024) {
-      res.status(413).json({ success: false, message: "Document exceeds the 10 MB limit" });
-      return;
-    }
-    const file = { buffer, contentType, originalName: safeName };
-    const fileError = validateMedicalDocument(file);
-    if (fileError) {
-      res.status(400).json({ success: false, message: fileError });
-      return;
-    }
-
-    const client = await pool.connect();
-    let blobName: string | undefined;
-    let transactionStarted = false;
-    try {
-      await client.query("BEGIN");
-      transactionStarted = true;
-      const patient = await client.query(
-        `SELECT p.patient_id
-         FROM sehatlink.hospital_patient_link l
-         JOIN sehatlink.patient p ON p.patient_id = l.patient_id
-         JOIN sehatlink.app_user u ON u.user_id = p.user_id
-         WHERE l.patient_id = $1 AND l.facility_id = $2
-           AND l.verification_status = 'Verified' AND l.is_mock = true
-           AND u.is_active = true AND u.is_mock = true
-         FOR SHARE OF l, p`,
-        [parsed.data.patient_id, req.staff!.facility_id]
-      );
-      if (patient.rows.length !== 1) {
-        await client.query("ROLLBACK");
-        transactionStarted = false;
-        res.status(403).json({ success: false, message: "Verified patient association required" });
-        return;
-      }
-
-      // No schema field defines a separate upload-consent grant. This creates a
-      // hospital-authored record under the verified care relationship; existing
-      // consent remains required for later hospital access to shared records.
-      blobName = await uploadMedicalDocument(file);
-      const inserted = await client.query(
-        `INSERT INTO sehatlink.medical_record (
-           patient_id, uploaded_by, source_facility_id, record_title,
-           record_category, record_date, description, file_name, file_type,
-           file_size_bytes, blob_reference, storage_status, source_type, is_mock
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'Uploaded', 'Hospital', true)
-         RETURNING record_id, record_title, record_category, record_date,
-                   file_name, file_type, file_size_bytes, storage_status, created_at`,
-        [parsed.data.patient_id, req.user!.user_id, req.staff!.facility_id,
-          parsed.data.record_title, parsed.data.record_category, parsed.data.record_date ?? null,
-          parsed.data.description ?? null, safeName, contentType, buffer.length, blobName]
-      );
-      const recordId = inserted.rows[0].record_id;
-      await client.query(
-        `INSERT INTO sehatlink.audit_log
-         (actor_user_id, action, entity_type, entity_id, outcome, is_mock)
-         VALUES ($1, 'UPLOAD_MEDICAL_RECORD', 'MEDICAL_RECORD', $2, 'Success', true)`,
-        [req.user!.user_id, String(recordId)]
-      );
-      await client.query("COMMIT");
-      transactionStarted = false;
-      res.status(201).json({ success: true, data: inserted.rows[0] });
-    } catch {
-      if (transactionStarted) await client.query("ROLLBACK").catch(() => undefined);
-      if (blobName) {
-        try {
-          await deleteMedicalDocument(blobName);
-        } catch {
-          console.error("Medical document cleanup failed after metadata error");
-        }
-      }
-      console.error("Medical document upload failed");
-      res.status(500).json({ success: false, message: "Unable to upload medical document" });
-    } finally {
-      client.release();
-    }
+router.get("/records/patients", authenticate, requireHospitalStaff, requireHospitalPermission("RECORDS_VIEW", "RECORDS_UPLOAD", "RECORDS_DOWNLOAD"), async (req: HospitalRequest, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT hpl.link_id, hpl.patient_id, p.user_id, u.full_name AS patient_name,
+              hpl.local_mrn, hpl.verification_status, hpl.created_at
+       FROM sehatlink.hospital_patient_link hpl
+       JOIN sehatlink.patient p ON p.patient_id = hpl.patient_id
+       JOIN sehatlink.app_user u ON u.user_id = p.user_id
+       WHERE hpl.facility_id = $1 AND hpl.is_mock = $2 AND u.is_mock = $2 AND u.is_active = true
+       ORDER BY CASE WHEN hpl.verification_status = 'Verified' THEN 0 ELSE 1 END,
+                u.full_name, hpl.created_at DESC`,
+      [req.staff!.facility_id, isMockMode()],
+    );
+    res.json({ success: true, total: result.rowCount, data: result.rows });
+  } catch {
+    res.status(500).json({ success: false, message: "Unable to load linked patients" });
   }
-);
+});
 
-// Retrieval requires an active consent explicitly linked to this record,
-// verified association at the receiving facility, and the staff member's facility.
-router.get(
-  "/records/:id/file",
-  authenticate,
-  requireHospitalStaff,
-  async (req: HospitalRequest, res) => {
-    const recordId = Number(req.params.id);
-    if (!Number.isSafeInteger(recordId) || recordId <= 0) {
-      res.status(400).json({ success: false, message: "Invalid record ID" });
-      return;
-    }
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
-      const result = await client.query(
-        `SELECT m.blob_reference, m.file_name, m.file_type, m.patient_id
-         FROM sehatlink.medical_record m
-         JOIN sehatlink.consent_record cr ON cr.record_id = m.record_id AND cr.patient_id = m.patient_id
-         JOIN sehatlink.consent c ON c.consent_id = cr.consent_id AND c.patient_id = cr.patient_id
-         JOIN sehatlink.hospital_patient_link l ON l.patient_id = m.patient_id
-         JOIN sehatlink.patient p ON p.patient_id = m.patient_id
-         JOIN sehatlink.app_user pu ON pu.user_id = p.user_id
-         WHERE m.record_id = $1 AND m.storage_status = 'Uploaded'
-           AND m.blob_reference IS NOT NULL AND m.is_mock = true
-           AND c.recipient_facility_id = $2 AND c.status = 'Active'
-           AND c.granted_at <= NOW() AND c.revoked_at IS NULL AND c.expires_at > NOW()
-           AND c.is_mock = true AND l.facility_id = $2
-           AND l.verification_status = 'Verified' AND l.is_mock = true
-           AND pu.is_mock = true
-         LIMIT 1`,
-        [recordId, req.staff!.facility_id]
-      );
-      if (result.rows.length !== 1) {
-        await client.query("ROLLBACK");
-        res.status(404).json({ success: false, message: "Authorized document not found" });
-        return;
-      }
-      const record = result.rows[0];
-      await client.query(
-        `INSERT INTO sehatlink.audit_log
-         (actor_user_id, action, entity_type, entity_id, outcome, is_mock)
-         VALUES ($1, 'DOWNLOAD_MEDICAL_RECORD', 'MEDICAL_RECORD', $2, 'Success', true)`,
-        [req.user!.user_id, String(recordId)]
-      );
-      await client.query("COMMIT");
-      const blob = medicalRecordsContainer.getBlockBlobClient(record.blob_reference);
-      const downloaded = await blob.downloadToBuffer();
-      res.setHeader("Content-Type", record.file_type);
-      res.setHeader("Content-Disposition", `attachment; filename="${String(record.file_name).replace(/[\r\n"\\]/g, "_")}"`);
-      res.setHeader("X-Content-Type-Options", "nosniff");
-      res.send(downloaded);
-    } catch {
-      await client.query("ROLLBACK").catch(() => undefined);
-      console.error("Medical document retrieval failed");
-      res.status(500).json({ success: false, message: "Unable to retrieve medical document" });
-    } finally {
-      client.release();
-    }
+router.get("/records/consents", authenticate, requireHospitalStaff, requireHospitalPermission("RECORDS_VIEW"), async (req: HospitalRequest, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT c.consent_id, c.patient_id, u.full_name AS patient_name, c.purpose,
+              CASE WHEN c.revoked_at IS NOT NULL OR c.status = 'Revoked' THEN 'Revoked'
+                   WHEN c.status = 'Expired' OR c.expires_at IS NULL OR c.expires_at <= NOW() THEN 'Expired'
+                   WHEN c.status = 'Active' AND c.granted_at <= NOW() THEN 'Active'
+                   ELSE 'Unavailable' END AS access_status,
+              c.granted_at, c.expires_at, c.revoked_at,
+              count(DISTINCT cr.record_id)::int AS shared_record_count
+       FROM sehatlink.consent c
+       JOIN sehatlink.patient p ON p.patient_id = c.patient_id
+       JOIN sehatlink.app_user u ON u.user_id = p.user_id
+       JOIN sehatlink.hospital_patient_link hpl
+         ON hpl.patient_id = c.patient_id AND hpl.facility_id = c.recipient_facility_id
+       LEFT JOIN sehatlink.consent_record cr
+         ON cr.consent_id = c.consent_id AND cr.patient_id = c.patient_id
+       WHERE c.recipient_facility_id = $1 AND c.is_mock = $2 AND u.is_mock = $2 AND u.is_active = true
+         AND hpl.verification_status = 'Verified' AND hpl.is_mock = $2
+       GROUP BY c.consent_id, c.patient_id, u.full_name
+       ORDER BY c.granted_at DESC, c.consent_id DESC`,
+      [req.staff!.facility_id, isMockMode()],
+    );
+    res.setHeader("Cache-Control", "no-store, private");
+    res.json({ success: true, total: result.rowCount, data: result.rows });
+  } catch {
+    res.status(500).json({ success: false, message: "Unable to load patient consent status" });
   }
-);
+});
 
-// Retrieve consent-authorized medical records
-
-router.get(
-  "/records",
-  authenticate,
-  requireHospitalStaff,
-  async (req: HospitalRequest, res) => {
-    try {
-      const result = await pool.query(
-        `SELECT DISTINCT
-            m.record_id,
-            m.patient_id,
-            pu.full_name AS patient_name,
-            m.record_title,
-            m.record_category,
-            TO_CHAR(
-              m.record_date,
-              'YYYY-MM-DD'
-            ) AS record_date,
-            m.description,
-            m.storage_status
-         FROM sehatlink.medical_record m
-         JOIN sehatlink.consent_record cr
-           ON m.record_id = cr.record_id
-           AND m.patient_id = cr.patient_id
-         JOIN sehatlink.consent c
-           ON cr.consent_id = c.consent_id
-           AND cr.patient_id = c.patient_id
-         JOIN sehatlink.patient p
-           ON m.patient_id = p.patient_id
-         JOIN sehatlink.hospital_patient_link hpl
-           ON hpl.patient_id = m.patient_id
-           AND hpl.facility_id = c.recipient_facility_id
-         JOIN sehatlink.app_user pu
-           ON p.user_id = pu.user_id
-         JOIN sehatlink.hospital_staff hs
-           ON hs.facility_id = c.recipient_facility_id
-         JOIN sehatlink.app_user su
-           ON hs.user_id = su.user_id
-         WHERE c.recipient_facility_id = $1
-           AND hs.staff_id = $2
-           AND hs.is_authorized = true
-           AND su.is_active = true
-           AND su.is_mock = $3
-           AND c.status = 'Active'
-           AND c.granted_at <= NOW()
-           AND c.revoked_at IS NULL
-           AND c.expires_at > NOW()
-           AND c.is_mock = $3
-           AND m.is_mock = $3
-           AND pu.is_mock = $3
-           AND hpl.verification_status = 'Verified'
-           AND hpl.is_mock = $3
-         ORDER BY m.record_id DESC`,
-        [
-          req.staff!.facility_id,
-          req.staff!.staff_id,
-          isMockMode()
-        ]
-      );
-
-      await pool.query(
-        `INSERT INTO sehatlink.audit_log (
-            actor_user_id,
-            action,
-            entity_type,
-            entity_id,
-            outcome,
-            is_mock
+router.get("/records", authenticate, requireHospitalStaff, requireHospitalPermission("RECORDS_VIEW", "RECORDS_DOWNLOAD"), async (req: HospitalRequest, res) => {
+  const parsed = recordFilters.safeParse(req.query);
+  if (!parsed.success) return res.status(400).json({ success: false, message: "Invalid medical record filters", errors: parsed.error.issues });
+  try {
+    const result = await pool.query(
+      `SELECT m.record_id, m.patient_id, pu.full_name AS patient_name,
+              m.record_title, m.record_category, m.record_date, m.description,
+              m.file_name, m.file_type, m.file_size_bytes, m.storage_status,
+              m.source_type, m.source_facility_id, source.facility_name AS source_facility_name,
+              uploader.full_name AS uploaded_by_name, m.created_at, m.updated_at,
+              CASE WHEN m.source_type = 'Hospital' AND m.source_facility_id = $1
+                   THEN 'hospital_contributed' ELSE 'patient_shared' END AS access_source,
+              CASE WHEN m.source_type = 'Hospital' AND m.source_facility_id = $1
+                   THEN 'Not required' ELSE 'Active' END AS consent_status,
+              c.purpose AS consent_purpose, c.granted_at AS consent_granted_at,
+              c.expires_at AS consent_expires_at
+       FROM sehatlink.medical_record m
+       JOIN sehatlink.patient p ON p.patient_id = m.patient_id
+       JOIN sehatlink.app_user pu ON pu.user_id = p.user_id
+       LEFT JOIN sehatlink.app_user uploader ON uploader.user_id = m.uploaded_by
+       LEFT JOIN sehatlink.healthcare_facility source ON source.facility_id = m.source_facility_id
+       LEFT JOIN LATERAL (
+         SELECT c0.consent_id, c0.purpose, c0.granted_at, c0.expires_at
+         FROM sehatlink.consent_record cr0
+         JOIN sehatlink.consent c0 ON c0.consent_id = cr0.consent_id AND c0.patient_id = cr0.patient_id
+         WHERE cr0.record_id = m.record_id AND cr0.patient_id = m.patient_id
+           AND c0.recipient_facility_id = $1 AND c0.status = 'Active'
+           AND c0.granted_at <= NOW() AND c0.revoked_at IS NULL
+           AND c0.expires_at IS NOT NULL AND c0.expires_at > NOW() AND c0.is_mock = $2
+         ORDER BY c0.granted_at DESC, c0.consent_id DESC LIMIT 1
+       ) c ON true
+       WHERE m.is_mock = $2 AND pu.is_mock = $2 AND pu.is_active = true
+         AND EXISTS (
+           SELECT 1 FROM sehatlink.hospital_patient_link hpl
+           WHERE hpl.patient_id = m.patient_id AND hpl.facility_id = $1
+             AND hpl.verification_status = 'Verified' AND hpl.is_mock = $2
          )
-         VALUES (
-           $1,
-           'VIEW_SHARED_RECORDS',
-           'HEALTHCARE_FACILITY',
-           $2,
-           'Success',
-           $3
-         )`,
-        [
-          req.user!.user_id,
-          req.staff!.facility_id,
-          isMockMode()
-        ]
+         AND ((m.source_type = 'Hospital' AND m.source_facility_id = $1) OR c.consent_id IS NOT NULL)
+         AND ($3::int IS NULL OR m.patient_id = $3)
+         AND ($4::varchar IS NULL OR m.record_category = $4)
+         AND ($5::date IS NULL OR m.record_date >= $5)
+         AND ($6::date IS NULL OR m.record_date <= $6)
+       ORDER BY m.record_date DESC NULLS LAST, m.created_at DESC, m.record_id DESC`,
+      [req.staff!.facility_id, isMockMode(), parsed.data.patient_id ?? null,
+        parsed.data.record_category ?? null, parsed.data.from ?? null, parsed.data.to ?? null],
+    );
+    if (result.rows.length) {
+      await pool.query(
+        `INSERT INTO sehatlink.audit_log (actor_user_id, action, entity_type, entity_id, outcome, description, is_mock)
+         SELECT $1, 'VIEW_MEDICAL_RECORD', 'MEDICAL_RECORD', x.record_id::text, 'Success', $2, $3
+         FROM unnest($4::int[]) AS x(record_id)`,
+        [req.user!.user_id, `facility_id=${req.staff!.facility_id}; source=list`, isMockMode(), result.rows.map(row => row.record_id)],
       );
-
-      res.json({
-        success: true,
-        total: result.rowCount,
-        data: result.rows
-      });
-
-    } catch {
-      res.status(500).json({
-        success: false,
-        message: "Unable to fetch shared records"
-      });
     }
+    res.setHeader("Cache-Control", "no-store, private");
+    res.json({ success: true, total: result.rowCount, data: result.rows });
+  } catch (error: any) {
+    if (error?.code === "42P01") return res.status(503).json({ success: false, message: "Apply migrations 001_patient_auth_vault.sql and 003_hospital_administration_ops.sql first." });
+    res.status(500).json({ success: false, message: "Unable to fetch authorized medical records" });
   }
-);
+});
 
-router.get("/records/:id/file",authenticate,requireHospitalStaff,async(req:HospitalRequest,res)=>{
-  const recordId=Number(req.params.id);
-  if(!Number.isSafeInteger(recordId)||recordId<=0)return res.status(400).json({success:false,message:"Invalid record ID"});
-  try{
-    const result=await pool.query(`SELECT m.blob_reference,m.file_name,m.file_type FROM sehatlink.medical_record m
-      JOIN sehatlink.consent_record cr ON cr.record_id=m.record_id AND cr.patient_id=m.patient_id
-      JOIN sehatlink.consent c ON c.consent_id=cr.consent_id AND c.patient_id=cr.patient_id
-      JOIN sehatlink.hospital_patient_link hpl ON hpl.patient_id=m.patient_id AND hpl.facility_id=c.recipient_facility_id
-      WHERE m.record_id=$1 AND c.recipient_facility_id=$2 AND c.status='Active' AND c.granted_at<=NOW()
-        AND c.revoked_at IS NULL AND c.expires_at>NOW() AND c.is_mock=$4 AND m.is_mock=$4
-        AND hpl.verification_status='Verified' AND hpl.is_mock=$4 AND m.storage_status='Uploaded'
-        AND EXISTS(SELECT 1 FROM sehatlink.hospital_staff hs WHERE hs.staff_id=$3 AND hs.facility_id=c.recipient_facility_id AND hs.is_authorized=true)`,
-      [recordId,req.staff!.facility_id,req.staff!.staff_id,isMockMode()]);
-    if(result.rowCount!==1||!result.rows[0].blob_reference)return res.status(404).json({success:false,message:"Shared document is unavailable or permission has expired."});
-    const blob=await readPrivateBlob(result.rows[0].blob_reference);const fileName=String(result.rows[0].file_name||"medical-record").replace(/[\\"\r\n]/g,"_");
-    await pool.query(`INSERT INTO sehatlink.audit_log(actor_user_id,action,entity_type,entity_id,outcome,is_mock) VALUES($1,'DOWNLOAD_SHARED_RECORD','MEDICAL_RECORD',$2,'Success',$3)`,[req.user!.user_id,String(recordId),isMockMode()]);
-    res.setHeader("X-Content-Type-Options","nosniff");res.setHeader("Content-Type",blob.contentType);res.setHeader("Content-Disposition",`attachment; filename="${fileName}"`);res.send(blob.bytes);
-  }catch(error:any){if(error?.message?.includes("not configured"))return res.status(503).json({success:false,message:"Private Azure Blob storage is not configured."});res.status(502).json({success:false,message:"Unable to retrieve shared document"});}
+// The upload creates only a hospital-authored record. It does not grant access
+// to the patient's other records; later views/downloads still use this policy.
+router.post("/records/upload", authenticate, requireHospitalStaff, requireHospitalPermission("RECORDS_UPLOAD"), medicalUpload, async (req: HospitalRequest, res) => {
+  const parsed = medicalUploadMetadata.safeParse(req.query);
+  const contentType = req.header("content-type")?.split(";")[0].trim().toLowerCase() ?? "";
+  const originalName = req.header("x-file-name")?.trim() ?? "";
+  const safeName = originalName.split(/[\\/]/).pop() ?? "";
+  const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+  if (!parsed.success || !safeName || safeName.length > 250 || /[\r\n\0]/.test(safeName)) {
+    return res.status(400).json({ success: false, message: "Invalid upload metadata or missing document" });
+  }
+  const file = { buffer, contentType, originalName: safeName };
+  const fileError = validateMedicalDocument(file);
+  if (fileError) return res.status(buffer.length > 10 * 1024 * 1024 ? 413 : 400).json({ success: false, message: fileError });
+
+  const client = await pool.connect();
+  let blobReference: string | undefined;
+  try {
+    await client.query("BEGIN");
+    const link = await client.query(
+      `SELECT hpl.link_id
+       FROM sehatlink.hospital_patient_link hpl
+       JOIN sehatlink.patient p ON p.patient_id = hpl.patient_id
+       JOIN sehatlink.app_user u ON u.user_id = p.user_id
+       WHERE hpl.patient_id = $1 AND hpl.facility_id = $2
+         AND hpl.verification_status = 'Verified' AND hpl.is_mock = $3
+         AND u.is_active = true AND u.is_mock = $3
+       LIMIT 1 FOR SHARE OF hpl, p, u`,
+      [parsed.data.patient_id, req.staff!.facility_id, isMockMode()],
+    );
+    if (link.rowCount !== 1) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ success: false, message: "Verified patient association required" });
+    }
+    blobReference = await uploadMedicalDocument(file);
+    const inserted = await client.query(
+      `INSERT INTO sehatlink.medical_record
+         (patient_id, uploaded_by, source_facility_id, record_title, record_category,
+          record_date, description, file_name, file_type, file_size_bytes,
+          blob_reference, storage_status, source_type, is_mock)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'Uploaded', 'Hospital', $12)
+       RETURNING record_id, patient_id, record_title, record_category, record_date,
+                 description, file_name, file_type, file_size_bytes, storage_status,
+                 source_type, created_at`,
+      [parsed.data.patient_id, req.user!.user_id, req.staff!.facility_id, parsed.data.record_title,
+        parsed.data.record_category, parsed.data.record_date ?? null, parsed.data.description ?? null,
+        safeName, contentType, buffer.length, blobReference, isMockMode()],
+    );
+    await writeMedicalRecordAudit(client, req.user!.user_id, inserted.rows[0].record_id,
+      req.staff!.facility_id, "UPLOAD_MEDICAL_RECORD", "Success", isMockMode());
+    await client.query("COMMIT");
+    res.status(201).json({ success: true, data: { ...inserted.rows[0], access_source: "hospital_contributed", consent_status: "Not required" } });
+  } catch (error: any) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    if (blobReference) await deleteMedicalDocument(blobReference).catch(() => console.error("Medical document cleanup failed after metadata error"));
+    if (error?.code === "42P01") return res.status(503).json({ success: false, message: "Apply migration 001_patient_auth_vault.sql first." });
+    if (error?.message?.includes("not configured") || error?.message?.includes("public access disabled")) return res.status(503).json({ success: false, message: "Private Azure Blob storage is not configured correctly." });
+    console.error("Medical document upload failed", safeBlobErrorCode(error));
+    res.status(500).json({ success: false, message: "Unable to upload medical document" });
+  } finally {
+    client.release();
+  }
+});
+
+router.get("/records/:id/file", authenticate, requireHospitalStaff, requireHospitalPermission("RECORDS_DOWNLOAD"), async (req: HospitalRequest, res) => {
+  const recordId = Number(req.params.id);
+  if (!Number.isSafeInteger(recordId) || recordId <= 0) return res.status(400).json({ success: false, message: "Invalid record ID" });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { record, decision } = await authorizeHospitalRecord(client, recordId, req.staff!.facility_id, isMockMode());
+    if (!record || !decision.allowed || record.storage_status !== "Uploaded" || !record.blob_reference) {
+      const reason = !record ? "record_not_found" : !decision.allowed ? decision.reason : "document_unavailable";
+      await writeMedicalRecordAudit(client, req.user!.user_id, recordId, req.staff!.facility_id, "DOWNLOAD_MEDICAL_RECORD", "Denied", isMockMode(), reason);
+      await client.query("COMMIT");
+      return res.status(404).json({ success: false, message: "Authorized document not found" });
+    }
+    let blob: Awaited<ReturnType<typeof readMedicalDocument>>;
+    try {
+      blob = await readMedicalDocument(record.blob_reference);
+    } catch (error) {
+      await writeMedicalRecordAudit(client, req.user!.user_id, recordId, req.staff!.facility_id, "DOWNLOAD_MEDICAL_RECORD", "Failed", isMockMode(), safeBlobErrorCode(error));
+      await client.query("COMMIT");
+      return res.status(502).json({ success: false, message: "Unable to retrieve medical document" });
+    }
+    await writeMedicalRecordAudit(client, req.user!.user_id, recordId, req.staff!.facility_id, "DOWNLOAD_MEDICAL_RECORD", "Success", isMockMode());
+    await client.query("COMMIT");
+    const fileName = String(record.file_name || "medical-record").replace(/[^\x20-\x7e]|["\\]/g, "_").trim() || "medical-record";
+    const viewInline = req.query.view === "1";
+    res.setHeader("Cache-Control", "no-store, private");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Type", blob.contentType);
+    res.setHeader("Content-Disposition", `${viewInline ? "inline" : "attachment"}; filename="${fileName}"`);
+    res.send(blob.bytes);
+  } catch (error: any) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    console.error("Medical document retrieval failed", safeBlobErrorCode(error));
+    res.status(500).json({ success: false, message: "Unable to retrieve medical document" });
+  } finally {
+    client.release();
+  }
+});
+
+router.get("/records/:id/access-history", authenticate, requireHospitalStaff, requireHospitalPermission("RECORDS_VIEW"), async (req: HospitalRequest, res) => {
+  const recordId = Number(req.params.id);
+  if (!Number.isSafeInteger(recordId) || recordId <= 0) return res.status(400).json({ success: false, message: "Invalid record ID" });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const visible = await client.query(
+      `SELECT m.record_id
+       FROM sehatlink.medical_record m
+       WHERE m.record_id = $1 AND m.is_mock = $3
+         AND EXISTS (SELECT 1 FROM sehatlink.hospital_patient_link hpl
+                     WHERE hpl.patient_id = m.patient_id AND hpl.facility_id = $2
+                       AND hpl.verification_status = 'Verified' AND hpl.is_mock = $3)
+         AND ((m.source_type = 'Hospital' AND m.source_facility_id = $2)
+              OR EXISTS (SELECT 1 FROM sehatlink.consent_record cr
+                         JOIN sehatlink.consent c ON c.consent_id = cr.consent_id AND c.patient_id = cr.patient_id
+                         WHERE cr.record_id = m.record_id AND cr.patient_id = m.patient_id
+                           AND c.recipient_facility_id = $2 AND c.is_mock = $3))`,
+      [recordId, req.staff!.facility_id, isMockMode()],
+    );
+    if (visible.rowCount !== 1) {
+      await writeMedicalRecordAudit(client, req.user!.user_id, recordId, req.staff!.facility_id, "VIEW_MEDICAL_RECORD_ACCESS_HISTORY", "Denied", isMockMode(), "record_not_visible_to_facility");
+      await client.query("COMMIT");
+      return res.status(404).json({ success: false, message: "Record access history not found" });
+    }
+    const history = await client.query(
+      `SELECT a.audit_id, a.action, a.outcome, a.description, a.created_at,
+              u.full_name AS actor_name, hs.staff_id, f.facility_name AS hospital_name,
+              CASE WHEN hs.staff_id IS NOT NULL THEN 'Hospital staff'
+                   WHEN c.consent_id IS NOT NULL THEN 'Patient' ELSE 'Unknown' END AS actor_type
+       FROM sehatlink.audit_log a
+       LEFT JOIN sehatlink.app_user u ON u.user_id = a.actor_user_id
+       LEFT JOIN sehatlink.hospital_staff hs ON hs.user_id = a.actor_user_id AND hs.facility_id = $2
+       LEFT JOIN sehatlink.consent c ON a.entity_type = 'CONSENT'
+         AND a.entity_id = c.consent_id::text AND c.recipient_facility_id = $2 AND c.is_mock = $3
+         AND EXISTS (SELECT 1 FROM sehatlink.consent_record cr
+                     WHERE cr.consent_id = c.consent_id AND cr.patient_id = c.patient_id AND cr.record_id = $1)
+       LEFT JOIN sehatlink.healthcare_facility f ON f.facility_id = COALESCE(hs.facility_id, c.recipient_facility_id)
+       WHERE a.is_mock = $3 AND (
+         (a.entity_type = 'MEDICAL_RECORD' AND a.entity_id = $1::text AND hs.facility_id = $2)
+         OR (a.entity_type = 'CONSENT' AND c.consent_id IS NOT NULL)
+       )
+       ORDER BY a.created_at DESC, a.audit_id DESC`,
+      [recordId, req.staff!.facility_id, isMockMode()],
+    );
+    await writeMedicalRecordAudit(client, req.user!.user_id, recordId, req.staff!.facility_id, "VIEW_MEDICAL_RECORD_ACCESS_HISTORY", "Success", isMockMode());
+    await client.query("COMMIT");
+    res.setHeader("Cache-Control", "no-store, private");
+    res.json({ success: true, total: history.rowCount, data: history.rows });
+  } catch {
+    await client.query("ROLLBACK").catch(() => undefined);
+    res.status(500).json({ success: false, message: "Unable to load record access history" });
+  } finally {
+    client.release();
+  }
+});
+
+router.get("/records/:id", authenticate, requireHospitalStaff, requireHospitalPermission("RECORDS_VIEW"), async (req: HospitalRequest, res) => {
+  const recordId = Number(req.params.id);
+  if (!Number.isSafeInteger(recordId) || recordId <= 0) return res.status(400).json({ success: false, message: "Invalid record ID" });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { record, decision } = await authorizeHospitalRecord(client, recordId, req.staff!.facility_id, isMockMode());
+    if (!record || !decision.allowed) {
+      const reason = decision.allowed ? "record_not_found" : decision.reason;
+      await writeMedicalRecordAudit(client, req.user!.user_id, recordId, req.staff!.facility_id, "VIEW_MEDICAL_RECORD", "Denied", isMockMode(), reason);
+      await client.query("COMMIT");
+      return res.status(404).json({ success: false, message: "Authorized record not found" });
+    }
+    await writeMedicalRecordAudit(client, req.user!.user_id, recordId, req.staff!.facility_id, "VIEW_MEDICAL_RECORD", "Success", isMockMode());
+    await client.query("COMMIT");
+    const { blob_reference: _blobReference, patient_user_id: _patientUserId, patient_active: _patientActive, uploaded_by: _uploadedBy, ...safeRecord } = record;
+    res.setHeader("Cache-Control", "no-store, private");
+    res.json({
+      success: true,
+      data: {
+        ...safeRecord,
+        access_source: decision.mode,
+        consent_status: decision.mode === "hospital_contributed" ? "Not required" : "Active",
+        consent_purpose: decision.consent?.purpose ?? null,
+        consent_expires_at: decision.consent?.expires_at ?? null,
+      },
+    });
+  } catch {
+    await client.query("ROLLBACK").catch(() => undefined);
+    res.status(500).json({ success: false, message: "Unable to load authorized record details" });
+  } finally {
+    client.release();
+  }
 });
 
 // Doctor profiles and schedules are managed only for the authenticated
-// administrator's facility. The schema has no doctor/department link or
-// doctor active flag, so only supported fields are exposed here.
+// administrator's facility. The schema has no doctor/department link.
 
 const doctorSchema = z.object({
   doctor_name: z.string().trim().min(2).max(150),
   qualification: z.string().trim().max(250).nullable().optional(),
+  pmdc_number: z.string().trim().max(60).nullable().optional(),
+  is_active: z.boolean().optional(),
   experience_years: z.number().int().min(0).nullable().optional(),
   consultation_fee: z.number().min(0).max(99999999.99).nullable().optional(),
   specialty_id: z.number().int().positive().nullable().optional(),
@@ -2386,40 +2460,11 @@ const doctorSchema = z.object({
   opd_timings: z.string().trim().max(150).nullable().optional(),
   source_url: httpSourceUrl.optional(),
 }).strict();
-const scheduleSchema = z.object({
-  day_name: z.enum(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]),
-  start_time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Use 24-hour HH:MM time"),
-  end_time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Use 24-hour HH:MM time"),
-  venue: z.string().trim().min(1).max(2000),
-  source_url: z.string().trim().url().refine(value => ["http:", "https:"].includes(new URL(value).protocol), "Source URL must use HTTP or HTTPS"),
-}).strict().refine(data => data.start_time < data.end_time, {
-  message: "End time must be after start time",
-  path: ["end_time"],
-});
-
-function scheduleRange(timings: string): { start: number; end: number } | null {
-  const match = timings.match(/(\d{1,2}):(\d{2})\s*(AM|PM)?\s*(?:-|–|to)\s*(\d{1,2}):(\d{2})\s*(AM|PM)?/i);
-  if (!match) return null;
-  const toMinutes = (hourText: string, minuteText: string, period?: string) => {
-    let hour = Number(hourText);
-    const minute = Number(minuteText);
-    if (hour > 23 || minute > 59) return null;
-    if (period) {
-      if (hour < 1 || hour > 12) return null;
-      hour = hour % 12 + (/PM/i.test(period) ? 12 : 0);
-    }
-    return hour * 60 + minute;
-  };
-  const start = toMinutes(match[1], match[2], match[3]);
-  const end = toMinutes(match[4], match[5], match[6]);
-  return start === null || end === null || start >= end ? null : { start, end };
-}
-
 function scheduleData(data: z.infer<typeof scheduleSchema>) {
   return [data.day_name, `${data.start_time}-${data.end_time}`, data.venue, data.source_url] as const;
 }
 
-router.get("/doctors/catalog", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
+router.get("/doctors/catalog", authenticate, requireHospitalStaff, requireHospitalPermission("DOCTORS_VIEW", "DOCTORS_MANAGE"), async (req: HospitalRequest, res) => {
   try {
     const [departments, specialties] = await Promise.all([
       pool.query(
@@ -2443,12 +2488,12 @@ router.get("/doctors/catalog", authenticate, requireHospitalStaff, requireHospit
   }
 });
 
-router.get("/doctors", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
+router.get("/doctors", authenticate, requireHospitalStaff, requireHospitalPermission("DOCTORS_VIEW", "DOCTORS_MANAGE"), async (req: HospitalRequest, res) => {
   try {
     const result = await pool.query(
       `SELECT d.doctor_id, d.facility_id, d.specialty_id, s.specialty_name,
               d.doctor_name, d.qualification, d.experience_years,
-              d.consultation_fee, d.opd_days, d.opd_timings, d.source_url,
+              d.consultation_fee, d.opd_days, d.opd_timings, d.pmdc_number, d.is_active, d.source_url,
               d.verification_status, d.is_mock,
               (d.is_mock AND EXISTS (
                 SELECT 1 FROM sehatlink.doctor_schedule ds WHERE ds.doctor_id = d.doctor_id
@@ -2466,7 +2511,7 @@ router.get("/doctors", authenticate, requireHospitalStaff, requireHospitalAdmin,
   }
 });
 
-router.post("/doctors", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
+router.post("/doctors", authenticate, requireHospitalStaff, requireHospitalPermission("DOCTORS_MANAGE"), async (req: HospitalRequest, res) => {
   const parsed = doctorSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ success: false, message: "Invalid doctor details", errors: parsed.error.issues });
@@ -2491,14 +2536,14 @@ router.post("/doctors", authenticate, requireHospitalStaff, requireHospitalAdmin
     const result = await client.query(
       `INSERT INTO sehatlink.doctor
          (facility_id, specialty_id, doctor_name, qualification,
-          experience_years, consultation_fee, opd_days, opd_timings,
+          experience_years, consultation_fee, opd_days, opd_timings, pmdc_number, is_active,
           source_url, verification_status, is_mock)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Pending', true)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'Pending', true)
        RETURNING *`,
       [req.staff!.facility_id, data.specialty_id ?? null, data.doctor_name,
        data.qualification || null, data.experience_years ?? null,
        data.consultation_fee ?? null, data.opd_days || null,
-       data.opd_timings || null, data.source_url || null]
+       data.opd_timings || null, data.pmdc_number || null, data.is_active ?? true, data.source_url || null]
     );
     const doctor = result.rows[0];
     await client.query(
@@ -2516,7 +2561,7 @@ router.post("/doctors", authenticate, requireHospitalStaff, requireHospitalAdmin
   } finally { client.release(); }
 });
 
-router.get("/doctors/:id", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
+router.get("/doctors/:id", authenticate, requireHospitalStaff, requireHospitalPermission("DOCTORS_VIEW", "DOCTORS_MANAGE"), async (req: HospitalRequest, res) => {
   const id = Number(req.params.id);
   if (!Number.isSafeInteger(id) || id <= 0) {
     res.status(400).json({ success: false, message: "Invalid doctor ID" });
@@ -2534,7 +2579,7 @@ router.get("/doctors/:id", authenticate, requireHospitalStaff, requireHospitalAd
   } catch { res.status(500).json({ success: false, message: "Unable to fetch doctor details" }); }
 });
 
-router.patch("/doctors/:id", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
+router.patch("/doctors/:id", authenticate, requireHospitalStaff, requireHospitalPermission("DOCTORS_MANAGE"), async (req: HospitalRequest, res) => {
   const id = Number(req.params.id);
   const parsed = doctorSchema.safeParse(req.body);
   if (!Number.isSafeInteger(id) || id <= 0 || !parsed.success) {
@@ -2561,13 +2606,13 @@ router.patch("/doctors/:id", authenticate, requireHospitalStaff, requireHospital
     const result = await client.query(
       `UPDATE sehatlink.doctor SET specialty_id = $1, doctor_name = $2,
          qualification = $3, experience_years = $4, consultation_fee = $5,
-         opd_days = $6, opd_timings = $7, source_url = $8,
+         opd_days = $6, opd_timings = $7, pmdc_number = $8, is_active = $9, source_url = $10,
          verification_status = 'Pending'
-       WHERE doctor_id = $9 AND facility_id = $10 AND is_mock = true
+       WHERE doctor_id = $11 AND facility_id = $12 AND is_mock = true
        RETURNING *`,
       [data.specialty_id ?? null, data.doctor_name, data.qualification || null,
        data.experience_years ?? null, data.consultation_fee ?? null,
-       data.opd_days || null, data.opd_timings || null, data.source_url || null,
+       data.opd_days || null, data.opd_timings || null, data.pmdc_number || null, data.is_active ?? true, data.source_url || null,
        id, req.staff!.facility_id]
     );
     await client.query(
@@ -2584,7 +2629,7 @@ router.patch("/doctors/:id", authenticate, requireHospitalStaff, requireHospital
   } finally { client.release(); }
 });
 
-router.delete("/doctors/:id", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
+router.delete("/doctors/:id", authenticate, requireHospitalStaff, requireHospitalPermission("DOCTORS_MANAGE"), async (req: HospitalRequest, res) => {
   const id = Number(req.params.id);
   if (!Number.isSafeInteger(id) || id <= 0) { res.status(400).json({ success: false, message: "Invalid doctor ID" }); return; }
   const client = await pool.connect();
@@ -2611,7 +2656,7 @@ router.delete("/doctors/:id", authenticate, requireHospitalStaff, requireHospita
   } finally { client.release(); }
 });
 
-router.get("/doctors/:id/schedules", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
+router.get("/doctors/:id/schedules", authenticate, requireHospitalStaff, requireHospitalPermission("DOCTORS_VIEW", "DOCTORS_MANAGE"), async (req: HospitalRequest, res) => {
   const id = Number(req.params.id);
   if (!Number.isSafeInteger(id) || id <= 0) { res.status(400).json({ success: false, message: "Invalid doctor ID" }); return; }
   try {
@@ -2628,20 +2673,16 @@ router.get("/doctors/:id/schedules", authenticate, requireHospitalStaff, require
 });
 
 async function checkDoctorOverlap(client: import("pg").PoolClient, doctorId: number, dayName: string, timings: string, exceptSchedule?: number) {
-  const requested = scheduleRange(timings);
-  if (!requested) return false;
+  if (!scheduleRange(timings)) return false;
   const result = await client.query(
     `SELECT schedule_id, timings FROM sehatlink.doctor_schedule
      WHERE doctor_id = $1 AND day_name = $2 AND ($3::bigint IS NULL OR schedule_id <> $3)`,
     [doctorId, dayName, exceptSchedule ?? null]
   );
-  return result.rows.some(row => {
-    const existing = scheduleRange(row.timings);
-    return existing !== null && requested.start < existing.end && existing.start < requested.end;
-  });
+  return result.rows.some(row => schedulesOverlap(timings, row.timings));
 }
 
-router.post("/doctors/:id/schedules", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
+router.post("/doctors/:id/schedules", authenticate, requireHospitalStaff, requireHospitalPermission("DOCTORS_MANAGE"), async (req: HospitalRequest, res) => {
   const id = Number(req.params.id);
   const parsed = scheduleSchema.safeParse(req.body);
   if (!Number.isSafeInteger(id) || id <= 0 || !parsed.success) { res.status(400).json({ success: false, message: "Invalid schedule details", errors: parsed.success ? undefined : parsed.error.issues }); return; }
@@ -2666,7 +2707,7 @@ router.post("/doctors/:id/schedules", authenticate, requireHospitalStaff, requir
   } finally { client.release(); }
 });
 
-router.patch("/doctors/:id/schedules/:scheduleId", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
+router.patch("/doctors/:id/schedules/:scheduleId", authenticate, requireHospitalStaff, requireHospitalPermission("DOCTORS_MANAGE"), async (req: HospitalRequest, res) => {
   const id = Number(req.params.id), scheduleId = Number(req.params.scheduleId);
   const parsed = scheduleSchema.safeParse(req.body);
   if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(scheduleId) || scheduleId <= 0 || !parsed.success) { res.status(400).json({ success: false, message: "Invalid schedule update", errors: parsed.success ? undefined : parsed.error.issues }); return; }
@@ -2693,7 +2734,7 @@ router.patch("/doctors/:id/schedules/:scheduleId", authenticate, requireHospital
   } finally { client.release(); }
 });
 
-router.delete("/doctors/:id/schedules/:scheduleId", authenticate, requireHospitalStaff, requireHospitalAdmin, async (req: HospitalRequest, res) => {
+router.delete("/doctors/:id/schedules/:scheduleId", authenticate, requireHospitalStaff, requireHospitalPermission("DOCTORS_MANAGE"), async (req: HospitalRequest, res) => {
   const id = Number(req.params.id), scheduleId = Number(req.params.scheduleId);
   if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(scheduleId) || scheduleId <= 0) { res.status(400).json({ success: false, message: "Invalid schedule ID" }); return; }
   const client = await pool.connect();
@@ -2717,7 +2758,7 @@ router.delete("/doctors/:id/schedules/:scheduleId", authenticate, requireHospita
 
 // Only verified, active mock patients linked to the authenticated hospital
 // are offered for referral creation. POST validates this association again.
-router.get("/referrals/patients", authenticate, requireHospitalStaff, async (req: HospitalRequest, res) => {
+router.get("/referrals/patients", authenticate, requireHospitalStaff, requireHospitalPermission("REFERRALS_CREATE", "REFERRALS_MANAGE"), async (req: HospitalRequest, res) => {
   try {
     const result = await pool.query(
       `SELECT DISTINCT p.patient_id, u.full_name, l.local_mrn
@@ -2735,7 +2776,7 @@ router.get("/referrals/patients", authenticate, requireHospitalStaff, async (req
   }
 });
 
-router.get("/referrals/facilities", authenticate, requireHospitalStaff, async (req: HospitalRequest, res) => {
+router.get("/referrals/facilities", authenticate, requireHospitalStaff, requireHospitalPermission("REFERRALS_CREATE", "REFERRALS_MANAGE"), async (req: HospitalRequest, res) => {
   try {
     const result = await pool.query(
       `SELECT facility_id, facility_name, facility_type, city, area
@@ -2750,7 +2791,7 @@ router.get("/referrals/facilities", authenticate, requireHospitalStaff, async (r
   }
 });
 
-router.get("/referrals/facilities/:facilityId/specialties", authenticate, requireHospitalStaff, async (req: HospitalRequest, res) => {
+router.get("/referrals/facilities/:facilityId/specialties", authenticate, requireHospitalStaff, requireHospitalPermission("REFERRALS_CREATE", "REFERRALS_MANAGE"), async (req: HospitalRequest, res) => {
   try {
     const result = await pool.query(
       `SELECT s.specialty_id, s.specialty_name
@@ -2779,6 +2820,7 @@ router.post(
   authenticate,
   requireCsrf,
   requireHospitalStaff,
+    requireHospitalPermission("REFERRALS_CREATE"),
   async (req: HospitalRequest, res) => {
 
     const parsed = referralSchema.safeParse(req.body);
@@ -2988,6 +3030,7 @@ router.get(
   "/referrals",
   authenticate,
   requireHospitalStaff,
+  requireHospitalPermission("REFERRALS_VIEW", "REFERRALS_CREATE", "REFERRALS_MANAGE"),
   async (req: HospitalRequest, res) => {
 
     try {
@@ -3083,6 +3126,7 @@ router.patch(
   authenticate,
   requireCsrf,
   requireHospitalStaff,
+  requireHospitalPermission("REFERRALS_MANAGE"),
   async (req: HospitalRequest, res) => {
 
     const referralId = Number(req.params.id);
@@ -3259,6 +3303,7 @@ router.get(
   "/referrals/:id",
   authenticate,
   requireHospitalStaff,
+  requireHospitalPermission("REFERRALS_VIEW", "REFERRALS_MANAGE"),
   async (req: HospitalRequest, res) => {
 
     const id = Number(req.params.id);
@@ -3324,6 +3369,7 @@ router.get(
   "/referrals/:id/history",
   authenticate,
   requireHospitalStaff,
+  requireHospitalPermission("REFERRALS_VIEW", "REFERRALS_MANAGE"),
   async (req: HospitalRequest, res) => {
 
     const referralId = Number(req.params.id);
@@ -3397,7 +3443,7 @@ const accessRequestSchema=z.object({
   duration_days:z.number().int().min(1).max(90)
 }).strict();
 
-router.post("/access-requests",authenticate,requireCsrf,requireHospitalStaff,async(req:HospitalRequest,res)=>{
+router.post("/access-requests",authenticate,requireCsrf,requireHospitalStaff,requireHospitalPermission("RECORDS_VIEW"),async(req:HospitalRequest,res)=>{
   const parsed=accessRequestSchema.safeParse(req.body);if(!parsed.success)return res.status(400).json({success:false,message:"Invalid access request",errors:parsed.error.issues});
   const client=await pool.connect();
   try{await client.query("BEGIN");
@@ -3412,8 +3458,19 @@ router.post("/access-requests",authenticate,requireCsrf,requireHospitalStaff,asy
   }catch(error:any){await client.query("ROLLBACK");if(error?.code==="42P01")return res.status(503).json({success:false,message:"Apply migration 001_patient_auth_vault.sql first."});if(error?.code==="23505")return res.status(409).json({success:false,message:"An active request already exists for this patient and hospital."});res.status(500).json({success:false,message:"Unable to create access request"});}finally{client.release();}
 });
 
-router.get("/access-requests",authenticate,requireHospitalStaff,async(req:HospitalRequest,res)=>{
-  try{const result=await pool.query(`SELECT ar.request_id,ar.patient_id,ar.purpose,ar.requested_scope,ar.requested_duration_days,ar.status,ar.created_at,ar.expires_at,ar.decision_at FROM sehatlink.hospital_access_request ar WHERE ar.facility_id=$1 AND ar.is_mock=$2 ORDER BY ar.created_at DESC`,[req.staff!.facility_id,isMockMode()]);res.json({success:true,total:result.rowCount,data:result.rows});}
+router.get("/access-requests",authenticate,requireHospitalStaff,requireHospitalPermission("RECORDS_VIEW"),async(req:HospitalRequest,res)=>{
+  try{const result=await pool.query(`SELECT ar.request_id,ar.patient_id,p.full_name AS patient_name,
+      ar.purpose,ar.requested_scope,ar.requested_duration_days,
+      CASE WHEN ar.status='Granted' AND (c.revoked_at IS NOT NULL OR c.status='Revoked') THEN 'Revoked'
+           WHEN ar.status='Granted' AND (c.status='Expired' OR c.expires_at IS NULL OR c.expires_at<=NOW()) THEN 'Expired'
+           WHEN ar.status='Granted' AND c.status='Active' AND c.granted_at<=NOW() AND c.expires_at>NOW() THEN 'Active'
+           ELSE ar.status END AS status,
+      ar.created_at,ar.expires_at,ar.decision_at,c.consent_id,c.expires_at AS consent_expires_at
+    FROM sehatlink.hospital_access_request ar
+    JOIN sehatlink.patient p ON p.patient_id=ar.patient_id
+    LEFT JOIN sehatlink.consent c ON c.consent_id=ar.consent_id AND c.patient_id=ar.patient_id AND c.is_mock=ar.is_mock
+    WHERE ar.facility_id=$1 AND ar.is_mock=$2
+    ORDER BY ar.created_at DESC`,[req.staff!.facility_id,isMockMode()]);res.json({success:true,total:result.rowCount,data:result.rows});}
   catch(error:any){if(error?.code==="42P01")return res.status(503).json({success:false,message:"Apply migration 001_patient_auth_vault.sql first."});res.status(500).json({success:false,message:"Unable to load access requests"});}
 });
 

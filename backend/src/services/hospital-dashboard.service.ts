@@ -1,9 +1,11 @@
 import { pool } from "../config/db";
 import { isMockMode } from "../middleware/auth.middleware";
 import { isReportStale, operationalStaleHours } from "./hospital-operations";
+import type { HospitalPermission } from "./hospital-permissions";
 
-export async function buildHospitalDashboard(facilityId: string) {
+export async function buildHospitalDashboard(facilityId: string, permissions: readonly HospitalPermission[] = []) {
   const mock = isMockMode();
+  const can = (permission: HospitalPermission) => permissions.includes(permission);
 
   const [
     facilityRes,
@@ -18,6 +20,7 @@ export async function buildHospitalDashboard(facilityId: string) {
     recentReferralsRes,
     recentStaffRes,
     recentOpsRes,
+    recentAuditRes,
   ] = await Promise.all([
     pool.query(
       `SELECT f.facility_id, f.facility_name, f.facility_type, f.ownership,
@@ -25,8 +28,8 @@ export async function buildHospitalDashboard(facilityId: string) {
               f.verification_status, f.location_verification, f.last_checked, f.updated_at,
               f.published_timings, f.published_emergency
        FROM sehatlink.healthcare_facility f
-       WHERE f.facility_id = $1`,
-      [facilityId],
+       WHERE f.facility_id = $1 AND f.is_mock = $2`,
+      [facilityId, mock],
     ),
     pool.query(
       `SELECT count(DISTINCT l.patient_id)::int AS n
@@ -50,20 +53,20 @@ export async function buildHospitalDashboard(facilityId: string) {
         `SELECT count(*)::int AS total_doctors,
                 count(*) FILTER (WHERE COALESCE(d.is_active, true) = true)::int AS active_doctors
          FROM sehatlink.doctor d
-         WHERE d.facility_id = $1`,
-        [facilityId],
+         WHERE d.facility_id = $1 AND d.is_mock = $2`,
+        [facilityId, mock],
       )
       .catch(async (err: any) => {
         if (err?.code !== "42703") throw err;
         const fallback = await pool.query(
           `SELECT count(*)::int AS total_doctors, count(*)::int AS active_doctors
-           FROM sehatlink.doctor WHERE facility_id = $1`,
-          [facilityId],
+           FROM sehatlink.doctor WHERE facility_id = $1 AND is_mock = $2`,
+          [facilityId, mock],
         );
         return fallback;
       }),
-    pool.query(`SELECT count(*)::int AS n FROM sehatlink.facility_department WHERE facility_id = $1`, [facilityId]),
-    pool.query(`SELECT count(*)::int AS n FROM sehatlink.facility_service WHERE facility_id = $1`, [facilityId]),
+    pool.query(`SELECT count(*)::int AS n FROM sehatlink.facility_department WHERE facility_id = $1 AND is_mock = $2`, [facilityId, mock]),
+    pool.query(`SELECT count(*)::int AS n FROM sehatlink.facility_service WHERE facility_id = $1 AND is_mock = $2`, [facilityId, mock]),
     pool.query(
       `SELECT
           count(*) FILTER (WHERE r.receiving_facility_id = $1 AND r.status <> 'Created')::int AS incoming_referrals,
@@ -91,10 +94,10 @@ export async function buildHospitalDashboard(facilityId: string) {
          FROM sehatlink.hospital_operational_info oi
          LEFT JOIN sehatlink.hospital_staff hs ON hs.staff_id = oi.updated_by
          LEFT JOIN sehatlink.app_user u ON u.user_id = hs.user_id
-         WHERE oi.facility_id = $1 AND oi.service_id IS NULL
+         WHERE oi.facility_id = $1 AND oi.service_id IS NULL AND oi.is_mock = $2
          ORDER BY oi.last_updated DESC NULLS LAST, oi.operational_id DESC
          LIMIT 1`,
-        [facilityId],
+        [facilityId, mock],
       )
       .catch(async (err: any) => {
         if (err?.code !== "42703") throw err;
@@ -105,10 +108,10 @@ export async function buildHospitalDashboard(facilityId: string) {
            FROM sehatlink.hospital_operational_info oi
            LEFT JOIN sehatlink.hospital_staff hs ON hs.staff_id = oi.updated_by
            LEFT JOIN sehatlink.app_user u ON u.user_id = hs.user_id
-           WHERE oi.facility_id = $1 AND oi.service_id IS NULL
+           WHERE oi.facility_id = $1 AND oi.service_id IS NULL AND oi.is_mock = $2
            ORDER BY oi.last_updated DESC NULLS LAST, oi.operational_id DESC
            LIMIT 1`,
-          [facilityId],
+          [facilityId, mock],
         );
       }),
     pool.query(
@@ -119,13 +122,13 @@ export async function buildHospitalDashboard(facilityId: string) {
        LEFT JOIN LATERAL (
          SELECT x.operational_status, x.total_capacity, x.available_capacity, x.last_updated
          FROM sehatlink.hospital_operational_info x
-         WHERE x.facility_id = fs.facility_id AND x.service_id = fs.service_id
+         WHERE x.facility_id = fs.facility_id AND x.service_id = fs.service_id AND x.is_mock = $2
          ORDER BY x.last_updated DESC NULLS LAST, x.operational_id DESC
          LIMIT 1
        ) oi ON true
-       WHERE fs.facility_id = $1
+       WHERE fs.facility_id = $1 AND fs.is_mock = $2
        ORDER BY s.service_name`,
-      [facilityId],
+      [facilityId, mock],
     ),
     pool.query(
       `SELECT r.referral_id, r.request_reference, r.status, r.created_at, r.updated_at,
@@ -162,10 +165,24 @@ export async function buildHospitalDashboard(facilityId: string) {
        LEFT JOIN sehatlink.service s ON s.service_id = oi.service_id
        LEFT JOIN sehatlink.hospital_staff hs ON hs.staff_id = oi.updated_by
        LEFT JOIN sehatlink.app_user u ON u.user_id = hs.user_id
-       WHERE oi.facility_id = $1
+       WHERE oi.facility_id = $1 AND oi.is_mock = $2
        ORDER BY oi.last_updated DESC NULLS LAST, oi.operational_id DESC
        LIMIT 6`,
-      [facilityId],
+      [facilityId, mock],
+    ),
+    pool.query(
+      `SELECT a.action, a.entity_type, a.outcome, a.created_at, u.full_name AS actor_name
+       FROM sehatlink.audit_log a
+       LEFT JOIN sehatlink.app_user u ON u.user_id = a.actor_user_id
+       WHERE a.is_mock = $2
+         AND a.actor_user_id IN (
+           SELECT hs.user_id FROM sehatlink.hospital_staff hs
+           JOIN sehatlink.app_user hu ON hu.user_id = hs.user_id
+           WHERE hs.facility_id = $1 AND hu.is_mock = $2
+         )
+       ORDER BY a.created_at DESC, a.audit_id DESC
+       LIMIT 8`,
+      [facilityId, mock],
     ),
   ]);
 
@@ -198,7 +215,7 @@ export async function buildHospitalDashboard(facilityId: string) {
   return {
     facility,
     stale_after_hours: operationalStaleHours(),
-    statistics: {
+    statistics: projectDashboardStatistics({
       linked_patients: patientCountRes.rows[0]?.n ?? 0,
       active_staff: staffCountsRes.rows[0]?.active_staff ?? 0,
       total_staff: staffCountsRes.rows[0]?.total_staff ?? 0,
@@ -209,23 +226,41 @@ export async function buildHospitalDashboard(facilityId: string) {
       incoming_referrals: referralCountsRes.rows[0]?.incoming_referrals ?? 0,
       outgoing_referrals: referralCountsRes.rows[0]?.outgoing_referrals ?? 0,
       pending_referrals: referralCountsRes.rows[0]?.pending_referrals ?? 0,
-      available_beds: currentFacilityOp ? currentFacilityOp.available_capacity : null,
-      total_beds: currentFacilityOp ? currentFacilityOp.total_capacity : null,
-    },
+      available_beds: currentFacilityOp?.available_capacity ?? null,
+      total_beds: currentFacilityOp?.total_capacity ?? null,
+    }, permissions),
     operational: {
-      current_facility_report: currentFacilityOp,
-      impacted_services: impactedServices,
+      current_facility_report: can("OPERATIONS_VIEW") ? currentFacilityOp : null,
+      impacted_services: can("OPERATIONS_VIEW") || can("SERVICES_VIEW") ? impactedServices : [],
       services_summary: {
-        available: serviceStatuses.filter(s => s.operational_status === "Available").length,
-        limited: serviceStatuses.filter(s => s.operational_status === "Limited" || s.operational_status === "Under Pressure").length,
-        unavailable: serviceStatuses.filter(s => s.operational_status === "Unavailable").length,
-        unreported: serviceStatuses.filter(s => !s.operational_status || s.operational_status === "Unknown").length,
+        available: can("OPERATIONS_VIEW") || can("SERVICES_VIEW") ? serviceStatuses.filter(s => s.operational_status === "Available").length : null,
+        limited: can("OPERATIONS_VIEW") || can("SERVICES_VIEW") ? serviceStatuses.filter(s => s.operational_status === "Limited" || s.operational_status === "Under Pressure").length : null,
+        unavailable: can("OPERATIONS_VIEW") || can("SERVICES_VIEW") ? serviceStatuses.filter(s => s.operational_status === "Unavailable").length : null,
+        unreported: can("OPERATIONS_VIEW") || can("SERVICES_VIEW") ? serviceStatuses.filter(s => !s.operational_status || s.operational_status === "Unknown").length : null,
       },
     },
     recent_activity: {
-      recent_referrals: recentReferralsRes.rows,
-      recent_staff: recentStaffRes.rows,
-      recent_operational_updates: recentOpsRes.rows,
+      recent_referrals: can("REFERRALS_VIEW") ? recentReferralsRes.rows : [],
+      recent_staff: can("STAFF_VIEW") ? recentStaffRes.rows : [],
+      recent_operational_updates: can("OPERATIONS_VIEW") ? recentOpsRes.rows : [],
+      recent_audit_activity: recentAuditRes.rows,
     },
   };
+}
+
+export type DashboardStatistics = Record<string, number | null>;
+
+export function projectDashboardStatistics(raw: DashboardStatistics, permissions: readonly HospitalPermission[]): DashboardStatistics {
+  const allow = (permission: HospitalPermission) => permissions.includes(permission);
+  const permissionsByMetric: Record<string, HospitalPermission> = {
+    linked_patients: "RECORDS_VIEW", active_staff: "STAFF_VIEW", total_staff: "STAFF_VIEW",
+    total_doctors: "DOCTORS_VIEW", active_doctors: "DOCTORS_VIEW", total_departments: "DEPARTMENTS_VIEW",
+    total_services: "SERVICES_VIEW", incoming_referrals: "REFERRALS_VIEW", outgoing_referrals: "REFERRALS_VIEW",
+    pending_referrals: "REFERRALS_VIEW", available_beds: "OPERATIONS_VIEW", total_beds: "OPERATIONS_VIEW",
+  };
+  return Object.fromEntries(Object.entries(raw).map(([key, value]) => {
+    const permission = permissionsByMetric[key];
+    const allowed = permission === "DOCTORS_VIEW" ? allow("DOCTORS_VIEW") || allow("DOCTORS_MANAGE") : permission ? allow(permission) : false;
+    return [key, allowed ? value : null];
+  }));
 }

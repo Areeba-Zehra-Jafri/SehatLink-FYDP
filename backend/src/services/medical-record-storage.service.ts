@@ -1,5 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { medicalRecordsContainer } from "../config/blob";
+import { deletePrivateBlob, readPrivateBlob, uploadPrivateBlob } from "./blob-storage";
+
+export const MAX_MEDICAL_DOCUMENT_BYTES = 10 * 1024 * 1024;
 
 export interface MedicalDocument {
   buffer: Buffer;
@@ -14,6 +15,9 @@ const extensionsByType: Record<string, string> = {
 };
 
 export function validateMedicalDocument(file: MedicalDocument): string | null {
+  if (file.buffer.length === 0 || file.buffer.length > MAX_MEDICAL_DOCUMENT_BYTES) {
+    return "Document must be between 1 byte and 10 MB";
+  }
   const extension = file.originalName.split(".").pop()?.toLowerCase();
   const expectedExtension = extensionsByType[file.contentType];
   if (!expectedExtension || extension !== expectedExtension && !(expectedExtension === "jpg" && extension === "jpeg")) {
@@ -30,15 +34,15 @@ export function validateMedicalDocument(file: MedicalDocument): string | null {
 }
 
 export async function uploadMedicalDocument(file: MedicalDocument): Promise<string> {
-  const extension = extensionsByType[file.contentType];
-  const blobName = `medical-records/${randomUUID()}.${extension}`;
-  const blob = medicalRecordsContainer.getBlockBlobClient(blobName);
-  await blob.uploadData(file.buffer, {
-    blobHTTPHeaders: { blobContentType: file.contentType },
-  });
-  return blobName;
+  const validation = validateMedicalDocument(file);
+  if (validation) throw new Error(validation);
+  // Store under the shared private record prefix so uploads and reads use the
+  // same generated-reference and integrity checks.
+  return uploadPrivateBlob(file.buffer, file.contentType);
 }
 
 export async function deleteMedicalDocument(blobName: string): Promise<void> {
-  await medicalRecordsContainer.getBlockBlobClient(blobName).deleteIfExists();
+  await deletePrivateBlob(blobName);
 }
+
+export const readMedicalDocument = readPrivateBlob;

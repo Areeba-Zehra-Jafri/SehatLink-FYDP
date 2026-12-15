@@ -4,6 +4,7 @@ export type Doctor = {
   doctor_id: number; facility_id: string; specialty_id: number | null; specialty_name: string | null;
   doctor_name: string; qualification: string | null; experience_years: number | null;
   consultation_fee: string | number | null; opd_days: string | null; opd_timings: string | null;
+  pmdc_number: string | null; is_active: boolean;
   source_url: string | null; verification_status: string | null; is_mock: boolean; can_manage: boolean;
 };
 export type DoctorInput = Omit<Doctor, "doctor_id" | "facility_id" | "specialty_name" | "verification_status" | "is_mock" | "can_manage">;

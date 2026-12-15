@@ -1,4 +1,4 @@
-﻿import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
   Activity,
@@ -7,7 +7,6 @@ import {
   ArrowUpRight,
   Bell,
   Building2,
-  CalendarDays,
   Check,
   ChevronDown,
   ChevronRight,
@@ -18,14 +17,12 @@ import {
   LifeBuoy,
   LogOut,
   Menu,
-  MoreHorizontal,
   Plus,
   Search,
   Settings,
   ShieldCheck,
   Stethoscope,
   Users,
-  X,
 } from "lucide-react";
 import {
   loadSession,
@@ -40,18 +37,12 @@ import DepartmentsServices from "./offerings/DepartmentsServices";
 import Referrals from "./referrals/Referrals";
 import Doctors from "./doctors/Doctors";
 import HospitalProfile from "./profile/HospitalProfile";
+import MedicalRecords from "./records/MedicalRecords";
 import HospitalRegistrationPage from "./registration/HospitalRegistrationPage";
 import ApplicationStatusPage from "./registration/ApplicationStatusPage";
 import ActivateAdminPage from "./registration/ActivateAdminPage";
 import SystemAdminPortal from "./admin/SystemAdminPortal";
-
-type Entry = { name: string; detail: string; status: string; date: string };
-const records: Entry[] = [
-  { name: "MRN-2026-0148", detail: "Fatima Noor · Laboratory report", status: "Shared", date: "12 Dec 2026" },
-  { name: "MRN-2026-0147", detail: "Usman Ali · Discharge summary", status: "Consent needed", date: "11 Dec 2026" },
-  { name: "MRN-2026-0146", detail: "Hira Shah · Imaging report", status: "Shared", date: "10 Dec 2026" },
-  { name: "MRN-2026-0145", detail: "Hassan Raza · Prescription", status: "Pending", date: "09 Dec 2026" },
-];
+import { getDashboard, type DashboardData } from "./services/dashboard.service";
 
 const navGroups = [
   {
@@ -67,7 +58,7 @@ const navGroups = [
   {
     title: "CARE COORDINATION",
     items: [
-      { label: "Patient Records", path: "/records", icon: FileText, count: "12" },
+      { label: "Patient Records", path: "/records", icon: FileText },
       { label: "Referrals", path: "/referrals", icon: Activity },
     ],
   },
@@ -299,6 +290,8 @@ function Portal({ session, onLogout }: { session: Session; onLogout: () => void 
   const activeItem = navGroups.flatMap(g => g.items).find(i => location.pathname.startsWith(i.path));
   const title = activeItem?.label ?? "Dashboard";
   const isAdmin = session.user.role === "HOSPITAL_ADMIN";
+  const can = (permission: string) => isAdmin || session.hospital.permissions.includes(permission);
+  const navPermission: Record<string, string> = { "/profile": "PROFILE_VIEW", "/staff": "STAFF_VIEW", "/departments": "DEPARTMENTS_VIEW", "/doctors": "DOCTORS_VIEW", "/records": "RECORDS_VIEW", "/referrals": "REFERRALS_VIEW" };
   const initials = session.user.full_name
     .split(/\s+/)
     .slice(0, 2)
@@ -336,7 +329,7 @@ function Portal({ session, onLogout }: { session: Session; onLogout: () => void 
             <div className="nav-group" key={group.title}>
               <div className="nav-label">{group.title}</div>
               {group.items
-                .filter(item => isAdmin || !["/staff", "/departments", "/doctors"].includes(item.path))
+                .filter(item => item.path === "/departments" ? can("DEPARTMENTS_VIEW") || can("SERVICES_VIEW") : !navPermission[item.path] || can(navPermission[item.path]))
                 .map(item => (
                   <NavLink
                     onClick={() => setMobileNav(false)}
@@ -346,9 +339,6 @@ function Portal({ session, onLogout }: { session: Session; onLogout: () => void 
                   >
                     <item.icon size={18} />
                     <span>{item.label}</span>
-                    {"count" in item && typeof item.count === "string" ? (
-                      <span className="nav-count">{item.count}</span>
-                    ) : null}
                   </NavLink>
                 ))}
             </div>
@@ -395,7 +385,7 @@ function Portal({ session, onLogout }: { session: Session; onLogout: () => void 
           <div className="topbar-actions">
             <label className="global-search">
               <Search size={16} />
-              <input placeholder="Search anything..." />
+              <input placeholder="Search anything…" />
               <kbd>⌘ K</kbd>
             </label>
             <button
@@ -421,12 +411,12 @@ function Portal({ session, onLogout }: { session: Session; onLogout: () => void 
         <main className="page-content">
           <Routes>
             <Route path="/dashboard" element={<Dashboard session={session} />} />
-            <Route path="/profile" element={isAdmin ? <HospitalProfile /> : <AccessDenied />} />
-            <Route path="/staff" element={isAdmin ? <StaffManagement /> : <AccessDenied />} />
-            <Route path="/departments" element={isAdmin ? <DepartmentsServices /> : <AccessDenied />} />
-            <Route path="/doctors" element={isAdmin ? <Doctors /> : <AccessDenied />} />
-            <Route path="/records" element={<ManagementPage type="records" initial={records} />} />
-            <Route path="/referrals" element={<Referrals />} />
+            <Route path="/profile" element={can("PROFILE_VIEW") ? <HospitalProfile canManageOperations={can("OPERATIONS_MANAGE")} /> : <AccessDenied />} />
+            <Route path="/staff" element={can("STAFF_VIEW") ? <StaffManagement canManage={isAdmin} /> : <AccessDenied />} />
+            <Route path="/departments" element={can("DEPARTMENTS_VIEW") || can("SERVICES_VIEW") ? <DepartmentsServices canManage={isAdmin} canViewDepartments={can("DEPARTMENTS_VIEW")} canViewServices={can("SERVICES_VIEW")} /> : <AccessDenied />} />
+            <Route path="/doctors" element={can("DOCTORS_VIEW") || can("DOCTORS_MANAGE") ? <Doctors canManage={can("DOCTORS_MANAGE")} /> : <AccessDenied />} />
+            <Route path="/records" element={can("RECORDS_VIEW") ? <MedicalRecords canUpload={can("RECORDS_UPLOAD")} canDownload={can("RECORDS_DOWNLOAD")} /> : <AccessDenied />} />
+            <Route path="/referrals" element={can("REFERRALS_VIEW") || can("REFERRALS_CREATE") || can("REFERRALS_MANAGE") ? <Referrals canCreate={can("REFERRALS_CREATE")} canManage={can("REFERRALS_MANAGE")} /> : <AccessDenied />} />
             <Route path="*" element={<Navigate to="/dashboard" replace />} />
           </Routes>
         </main>
@@ -460,531 +450,43 @@ function PageHeading({
 
 function Dashboard({ session }: { session: Session }) {
   const navigate = useNavigate();
-  return (
-    <>
-      <PageHeading
-        eyebrow="HOSPITAL WORKSPACE"
-        title={`Welcome, ${session.user.full_name}`}
-        description={`Here's what's happening at ${session.hospital.facility_name} today.`}
-        action={
-          <button className="button outline">
-            <CalendarDays size={16} /> Dec 2026 <ChevronDown size={15} />
-          </button>
-        }
-      />
-      <div className="welcome-banner">
-        <div className="welcome-copy">
-          <span className="banner-tag">
-            <span /> FACILITY STATUS
-          </span>
-          <h2>Your hospital is looking good.</h2>
-          <p>Your facility profile is verified and visible in the SehatLink directory.</p>
-          <button onClick={() => navigate("/profile")}>
-            View hospital profile <ArrowRight size={15} />
-          </button>
-        </div>
-        <div className="banner-art">
-          <div className="banner-ring ring-a" />
-          <div className="banner-ring ring-b" />
-          <div className="banner-cross">
-            <span />
-            <i />
-          </div>
-          <div className="banner-floating">
-            <ShieldCheck size={17} />
-            <span>
-              <strong>Verified</strong>
-              <small>Facility status</small>
-            </span>
-          </div>
-        </div>
-      </div>
-      <section className="stats-grid">
-        <Stat icon={<Users />} label="Total patients" value="2,840" delta="12.8%" trend="up" note="vs last month" tint="blue" />
-        <Stat icon={<CalendarDays />} label="Appointments today" value="128" delta="8.2%" trend="up" note="vs last week" tint="cyan" />
-        <Stat icon={<FileText />} label="Shared records" value="64" delta="2.4%" trend="down" note="vs last month" tint="violet" />
-        <Stat icon={<Activity />} label="Referral workspace" value="Open" delta="View live referrals" trend="up" note="incoming and outgoing" tint="orange" />
+  const [data, setData] = useState<DashboardData | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const load = () => {
+    setLoading(true);
+    setError("");
+    getDashboard().then(setData).catch(err => setError((err as { response?: { data?: { message?: string } } })?.response?.data?.message || "Unable to load facility dashboard.")).finally(() => setLoading(false));
+  };
+  useEffect(() => { load(); }, []);
+  const stats = data?.statistics;
+  const report = data?.operational.current_facility_report;
+  const count = (value: number | null | undefined) => value == null ? "Not reported" : value.toLocaleString();
+  return <>
+    <PageHeading eyebrow="HOSPITAL WORKSPACE" title={`Welcome, ${session.user.full_name}`} description={session.hospital.facility_name} action={<button className="button outline" onClick={load}><Activity size={16}/> Refresh</button>} />
+    {error && <div className="form-error" role="alert">{error}</div>}
+    {loading && <div className="dashboard-loading"><span className="spinner"/> Loading facility data…</div>}
+    {!loading && data && <>
+      <section className="dashboard-facility-banner"><div><span className="eyebrow">FACILITY VERIFICATION</span><h2>{data.facility.facility_name}</h2><p>Verification status: <strong>{data.facility.verification_status || "Not reported"}</strong></p></div><button className="button outline" onClick={() => navigate("/profile")}>View profile <ArrowRight size={15}/></button></section>
+      <section className="dashboard-metric-grid">
+        {[{label:"Staff",value:stats?.total_staff,icon:Users},{label:"Active staff",value:stats?.active_staff,icon:Check},{label:"Doctors",value:stats?.total_doctors,icon:Stethoscope},{label:"Departments",value:stats?.total_departments,icon:ClipboardList},{label:"Services",value:stats?.total_services,icon:Activity},{label:"Verified linked patients",value:stats?.linked_patients,icon:Users},{label:"Incoming referrals",value:stats?.incoming_referrals,icon:ArrowDownRight},{label:"Outgoing referrals",value:stats?.outgoing_referrals,icon:ArrowUpRight},{label:"Pending referrals",value:stats?.pending_referrals,icon:Clock3},{label:"Available beds",value:stats?.available_beds,icon:Plus}].map(({label,value,icon:Icon})=><article className="dashboard-metric card" key={label}><span className="stat-icon cyan"><Icon size={19}/></span><strong>{count(value)}</strong><small>{label}</small></article>)}
       </section>
       <div className="dashboard-grid">
-        <section className="card activity-card">
-          <div className="card-heading">
-            <div>
-              <h3>Patient activity</h3>
-              <p>Patient visits and referrals over time</p>
-            </div>
-            <button className="select-button">
-              This month <ChevronDown size={14} />
-            </button>
-          </div>
-          <div className="chart-legend">
-            <span>
-              <i className="legend-blue" /> Patient visits
-            </span>
-            <span>
-              <i className="legend-cyan" /> Referrals
-            </span>
-            <strong>
-              1,284 <small>visits this month</small>
-            </strong>
-          </div>
-          <div className="chart-area">
-            <div className="chart-y">
-              <span>400</span>
-              <span>300</span>
-              <span>200</span>
-              <span>100</span>
-              <span>0</span>
-            </div>
-            <div className="chart-main">
-              <div className="gridlines">
-                <i />
-                <i />
-                <i />
-                <i />
-                <i />
-              </div>
-              <div className="chart-bars">
-                {[
-                  [42, 25],
-                  [57, 36],
-                  [48, 30],
-                  [72, 45],
-                  [62, 34],
-                  [84, 48],
-                  [70, 42],
-                  [91, 55],
-                  [76, 46],
-                  [62, 36],
-                  [81, 51],
-                  [95, 63],
-                ].map(([a, b], i) => (
-                  <div className="bar-pair" key={i}>
-                    <span style={{ height: `${a}%` }} />
-                    <i style={{ height: `${b}%` }} />
-                  </div>
-                ))}
-              </div>
-              <div className="chart-x">
-                <span>Jan</span>
-                <span>Feb</span>
-                <span>Mar</span>
-                <span>Apr</span>
-                <span>May</span>
-                <span>Jun</span>
-                <span>Jul</span>
-                <span>Aug</span>
-                <span>Sep</span>
-                <span>Oct</span>
-                <span>Nov</span>
-                <span>Dec</span>
-              </div>
-            </div>
-          </div>
+        <section className="card dashboard-ops"><div className="card-heading"><div><h3>Operational overview</h3><p>Latest facility report</p></div><button className="button outline small-button" onClick={() => navigate("/profile")}>Manage operations</button></div>
+          {!report ? <p>No facility operational report has been submitted.</p> : <><div className="dashboard-ops-values"><div><small>Status</small><strong>{report.operational_status || "Not reported"}</strong></div><div><small>Occupied / total beds</small><strong>{report.occupied_beds == null || report.total_capacity == null ? "Not reported" : `${report.occupied_beds} / ${report.total_capacity}`}</strong></div><div><small>Available beds</small><strong>{count(report.available_capacity)}</strong></div><div><small>Emergency status</small><strong>{report.emergency_status || "Not reported"}</strong></div></div><p className={report.is_stale ? "dashboard-stale" : "muted"}>{report.is_stale ? `This report is stale (older than ${data.stale_after_hours} hours).` : `Updated ${report.last_updated ? new Date(report.last_updated).toLocaleString() : "at an unknown time"}${report.updated_by_name ? ` by ${report.updated_by_name}` : ""}.`}</p></>}
+          <p>Services: {count(data.operational.services_summary.available)} available · {count(data.operational.services_summary.limited)} limited · {count(data.operational.services_summary.unavailable)} unavailable · {count(data.operational.services_summary.unreported)} unreported</p>
         </section>
-        <section className="card referral-summary">
-          <div className="card-heading">
-            <div>
-              <h3>Referral workspace</h3>
-              <p>Live referral management</p>
-            </div>
-            <Activity size={20} />
-          </div>
-          <div className="referral-dashboard-callout">
-            <span className="stat-icon cyan">
-              <Activity size={20} />
-            </span>
-            <strong>Manage incoming and outgoing referrals</strong>
-            <p>Review current status, referral details and the complete status timeline.</p>
-          </div>
-          <Link to="/referrals" className="card-link">
-            Open referrals <ArrowRight size={15} />
-          </Link>
+        <section className="card"><div className="card-heading"><div><h3>Recent activity</h3><p>Facility-scoped updates</p></div><Activity size={20}/></div>
+          <div className="dashboard-activity-list">{data.recent_activity.recent_audit_activity?.map((item, i) => <div key={`${item.action}-${item.created_at}-${i}`}><span className="stat-icon blue"><Check size={16}/></span><span><strong>{item.action.replaceAll("_", " ")}</strong><small>{item.actor_name || "Facility user"} · {new Date(item.created_at).toLocaleString()} · {item.outcome}</small></span></div>)}
+          {(!data.recent_activity.recent_audit_activity || data.recent_activity.recent_audit_activity.length === 0) && data.recent_activity.recent_referrals.map(item => <div key={item.referral_id}><span className="stat-icon cyan"><Activity size={16}/></span><span><strong>{item.direction} referral · {item.status}</strong><small>{item.patient_name} · {item.request_reference}</small></span></div>)}
+          {(!data.recent_activity.recent_audit_activity || data.recent_activity.recent_audit_activity.length === 0) && data.recent_activity.recent_referrals.length === 0 && data.recent_activity.recent_operational_updates.map(item => <div key={item.operational_id}><span className="stat-icon cyan"><Activity size={16}/></span><span><strong>{item.service_name || "Facility"} operational report · {item.operational_status || "Unreported"}</strong><small>{item.updated_by_name || "Staff member"} · {item.last_updated ? new Date(item.last_updated).toLocaleString() : "Time not recorded"}</small></span></div>)}
+          {(!data.recent_activity.recent_audit_activity || data.recent_activity.recent_audit_activity.length === 0) && data.recent_activity.recent_referrals.length === 0 && data.recent_activity.recent_operational_updates.length === 0 && data.recent_activity.recent_staff.map(item => <div key={item.staff_id}><span className="stat-icon blue"><Users size={16}/></span><span><strong>{item.full_name} joined the team</strong><small>{item.designation || item.role_name} · {item.created_at ? new Date(item.created_at).toLocaleString() : "Time not recorded"}</small></span></div>)}
+          {(!data.recent_activity.recent_audit_activity || data.recent_activity.recent_audit_activity.length === 0) && data.recent_activity.recent_referrals.length === 0 && data.recent_activity.recent_operational_updates.length === 0 && data.recent_activity.recent_staff.length === 0 && <p>No recent activity is available.</p>}</div>
         </section>
       </div>
-      <div className="dashboard-grid lower-grid">
-        <section className="card referral-dashboard-card">
-          <div className="card-heading">
-            <div>
-              <h3>Referrals</h3>
-              <p>Open the live referral workspace</p>
-            </div>
-            <Link className="text-link" to="/referrals">
-              View all <ArrowRight size={15} />
-            </Link>
-          </div>
-          <p>
-            Incoming and outgoing referrals are loaded from the hospital API, with status history and actions scoped to
-            your hospital.
-          </p>
-          <Link className="button primary" to="/referrals">
-            <Activity size={16} /> Manage referrals
-          </Link>
-        </section>
-        <section className="card quick-actions">
-          <div className="card-heading">
-            <div>
-              <h3>Quick actions</h3>
-              <p>Common tasks at a glance</p>
-            </div>
-          </div>
-          <div className="action-list">
-            {session.user.role === "HOSPITAL_ADMIN" && (
-              <QuickAction
-                icon={<Stethoscope />}
-                title="Manage doctors and schedules"
-                detail="Review doctors and OPD availability"
-                onClick={() => navigate("/doctors")}
-              />
-            )}
-            {session.user.role === "HOSPITAL_ADMIN" && (
-              <QuickAction
-                icon={<Users />}
-                title="Manage staff"
-                detail="Add or update team members"
-                onClick={() => navigate("/staff")}
-              />
-            )}
-            <QuickAction
-              icon={<FileText />}
-              title="Review patient records"
-              detail="Check consent and shared records"
-              onClick={() => navigate("/records")}
-            />
-            <QuickAction
-              icon={<Activity />}
-              title="View referrals"
-              detail="Track care coordination"
-              onClick={() => navigate("/referrals")}
-            />
-          </div>
-        </section>
-      </div>
-    </>
-  );
-}
-
-function Stat({
-  icon,
-  label,
-  value,
-  delta,
-  trend,
-  note,
-  tint,
-}: {
-  icon: ReactNode;
-  label: string;
-  value: string;
-  delta: string;
-  trend: string;
-  note: string;
-  tint: string;
-}) {
-  return (
-    <article className="stat-card">
-      <div className="stat-top">
-        <span className={`stat-icon ${tint}`}>{icon}</span>
-        <button className="icon-button tiny">
-          <MoreHorizontal size={18} />
-        </button>
-      </div>
-      <div className="stat-value">{value}</div>
-      <div className="stat-label">{label}</div>
-      <div className={`stat-change ${trend}`}>
-        <span>
-          {trend === "down" ? <ArrowDownRight size={14} /> : trend === "alert" ? <Clock3 size={14} /> : <ArrowUpRight size={14} />}{" "}
-          {delta}
-        </span>
-        <small>{note}</small>
-      </div>
-    </article>
-  );
-}
-
-function QuickAction({
-  icon,
-  title,
-  detail,
-  onClick,
-}: {
-  icon: ReactNode;
-  title: string;
-  detail: string;
-  onClick: () => void;
-}) {
-  return (
-    <button className="quick-action" onClick={onClick}>
-      <span className="quick-action-icon">{icon}</span>
-      <span>
-        <strong>{title}</strong>
-        <small>{detail}</small>
-      </span>
-      <ChevronRight size={17} />
-    </button>
-  );
-}
-
-const pageMeta = {
-  doctors: {
-    title: "Doctors",
-    eyebrow: "CLINICAL TEAM",
-    desc: "Manage doctor profiles, specialties and outpatient schedules.",
-    add: "Add doctor",
-    icon: Stethoscope,
-    columns: ["DOCTOR", "SPECIALTY & QUALIFICATION", "AVAILABILITY", "SCHEDULE"],
-  },
-  records: {
-    title: "Patient Records",
-    eyebrow: "CARE COORDINATION",
-    desc: "Review record sharing activity and patient access permissions.",
-    add: "Upload record",
-    icon: FileText,
-    columns: ["RECORD / PATIENT", "DOCUMENT TYPE", "ACCESS STATUS", "UPDATED"],
-  },
-  referrals: {
-    title: "Referrals",
-    eyebrow: "CARE COORDINATION",
-    desc: "Track incoming and outgoing patient referrals across facilities.",
-    add: "Create referral",
-    icon: Activity,
-    columns: ["REFERRAL / PATIENT", "CARE ROUTE", "STATUS", "CREATED"],
-  },
-} as const;
-
-function ManagementPage({ type, initial }: { type: keyof typeof pageMeta; initial: Entry[] }) {
-  const meta = pageMeta[type];
-  const [items, setItems] = useState(initial);
-  const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState("All statuses");
-  const [modal, setModal] = useState(false);
-  const [newName, setNewName] = useState("");
-  const filtered = useMemo(
-    () =>
-      items.filter(
-        x =>
-          `${x.name} ${x.detail} ${x.status}`.toLowerCase().includes(query.toLowerCase()) &&
-          (filter === "All statuses" || x.status.toLowerCase() === filter.toLowerCase()),
-      ),
-    [items, query, filter],
-  );
-  const addItem = (e: FormEvent) => {
-    e.preventDefault();
-    if (!newName.trim()) return;
-    setItems([
-      { name: newName.trim(), detail: "New entry · Add more details", status: "Pending", date: "Just now" },
-      ...items,
-    ]);
-    setNewName("");
-    setModal(false);
-  };
-  return (
-    <>
-      <PageHeading
-        eyebrow={meta.eyebrow}
-        title={meta.title}
-        description={meta.desc}
-        action={
-          <button className="button primary" onClick={() => setModal(true)}>
-            <Plus size={17} />
-            {meta.add}
-          </button>
-        }
-      />
-      <div className="management-stats">
-        <div>
-          <span className="stat-icon blue">
-            <meta.icon size={19} />
-          </span>
-          <span>
-            <strong>{items.length + (type === "records" ? 126 : type === "referrals" ? 20 : 0)}</strong>
-            <small>
-              {type === "doctors"
-                ? "Listed doctors"
-                : type === "records"
-                  ? "Total records"
-                  : type === "referrals"
-                    ? "Total referrals"
-                    : "Departments"}
-            </small>
-          </span>
-        </div>
-        <div>
-          <span className="stat-icon cyan">
-            <Check size={18} />
-          </span>
-          <span>
-            <strong>
-              {items.filter(i => ["Active", "Available", "Shared", "Accepted"].includes(i.status)).length + 2}
-            </strong>
-            <small>
-              {type === "records" ? "Shared with consent" : type === "referrals" ? "Accepted this month" : "Active"}
-            </small>
-          </span>
-        </div>
-        <div>
-          <span className="stat-icon orange">
-            <Clock3 size={18} />
-          </span>
-          <span>
-            <strong>
-              {items.filter(i => ["Pending", "Review", "Consent needed", "Under review"].includes(i.status)).length}
-            </strong>
-            <small>Needs attention</small>
-          </span>
-        </div>
-        <div className="management-note">
-          <ShieldCheck size={17} />
-          <span>Sample data shown for portal preview</span>
-        </div>
-      </div>
-      <section className="card management-card">
-        <div className="management-toolbar">
-          <div className="table-search">
-            <Search size={17} />
-            <input value={query} onChange={e => setQuery(e.target.value)} placeholder={`Search ${type}...`} />
-          </div>
-          <div className="toolbar-right">
-            <select aria-label="Filter status" value={filter} onChange={e => setFilter(e.target.value)}>
-              <option>All statuses</option>
-              {[...new Set(items.map(i => i.status))].map(s => (
-                <option key={s}>{s}</option>
-              ))}
-            </select>
-            <button className="button outline export-button">
-              <MoreHorizontal size={17} /> More
-            </button>
-          </div>
-        </div>
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                {meta.columns.map(c => (
-                  <th key={c}>{c}</th>
-                ))}
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {filtered.map((entry, i) => (
-                <tr key={`${entry.name}-${i}`}>
-                  <td>
-                    <span className="entry-cell">
-                      <span className={`entry-avatar entry-${i % 4}`}>
-                        {entry.name
-                          .split(/[\s-]+/)
-                          .slice(0, 2)
-                          .map(x => x[0])
-                          .join("")
-                          .slice(0, 2)
-                          .toUpperCase()}
-                      </span>
-                      <span>
-                        <strong>{entry.name}</strong>
-                        <small>
-                          {type === "records"
-                            ? "Patient record"
-                            : type === "referrals"
-                              ? "Referral request"
-                              : `SL-${String(4092 + i).padStart(5, "0")}`}
-                        </small>
-                      </span>
-                    </span>
-                  </td>
-                  <td>{entry.detail.split(" · ").slice(1).join(" · ") || entry.detail}</td>
-                  <td>
-                    <Status value={entry.status} />
-                  </td>
-                  <td>{entry.date}</td>
-                  <td>
-                    <button className="icon-button tiny" aria-label={`More options for ${entry.name}`}>
-                      <MoreHorizontal size={18} />
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          {filtered.length === 0 && (
-            <div className="empty-state">
-              <Search size={22} />
-              <strong>No matching entries</strong>
-              <span>Try another search or status filter.</span>
-            </div>
-          )}
-        </div>
-        <div className="table-footer">
-          <span>
-            Showing <strong>{filtered.length}</strong> of <strong>{items.length}</strong> entries
-          </span>
-          <div>
-            <button disabled>Previous</button>
-            <button className="current-page">1</button>
-            <button disabled>Next</button>
-          </div>
-        </div>
-      </section>
-      {type === "records" && (
-        <div className="records-consent-note">
-          <ShieldCheck size={18} />
-          <span>
-            <strong>Consent-aware access</strong>
-            <small>
-              Sample access statuses are for display. Record access must be authorized by the existing backend consent
-              workflow.
-            </small>
-          </span>
-          <button>
-            Learn more <ArrowRight size={14} />
-          </button>
-        </div>
-      )}
-      {modal && (
-        <div className="modal-backdrop" onClick={() => setModal(false)}>
-          <form className="modal" onSubmit={addItem} onClick={e => e.stopPropagation()}>
-            <div className="modal-heading">
-              <div>
-                <span className="eyebrow">{meta.eyebrow}</span>
-                <h2>{meta.add}</h2>
-              </div>
-              <button type="button" className="icon-button" onClick={() => setModal(false)} aria-label="Close">
-                <X size={20} />
-              </button>
-            </div>
-            <p>This entry will be added to the local preview only.</p>
-            <label className="field">
-              Name
-              <input
-                autoFocus
-                required
-                value={newName}
-                onChange={e => setNewName(e.target.value)}
-                placeholder={type === "doctors" ? "Doctor name" : "Record or referral title"}
-              />
-            </label>
-            <div className="modal-actions">
-              <button type="button" className="button outline" onClick={() => setModal(false)}>
-                Cancel
-              </button>
-              <button className="button primary">
-                <Plus size={16} /> Add to preview
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-    </>
-  );
-}
-
-function Status({ value }: { value: string }) {
-  const cls = value.toLowerCase().replaceAll(" ", "-");
-  return (
-    <span className={`status-pill status-${cls}`}>
-      <i />
-      {value}
-    </span>
-  );
+    </>}
+    {!loading && !data && !error && <div className="empty-state">Dashboard data is unavailable.</div>}
+  </>;
 }
 
 function AccessDenied() {

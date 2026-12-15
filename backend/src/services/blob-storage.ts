@@ -40,6 +40,18 @@ function assertReference(reference: string, prefix = "patient-records") {
   }
 }
 
+export function isValidMedicalRecordBlobReference(reference: string) {
+  const patientVaultReference = new RegExp(`^patient-records/${UUID_PART}$`);
+  const legacyHospitalReference = new RegExp(`^medical-records/${UUID_PART}\\.(pdf|jpg|png)$`);
+  return patientVaultReference.test(reference) || legacyHospitalReference.test(reference);
+}
+
+function assertMedicalRecordReference(reference: string) {
+  if (!isValidMedicalRecordBlobReference(reference)) {
+    throw new Error("Invalid private blob reference");
+  }
+}
+
 /** Hospital registration documents live under their own prefix in the same private container. */
 export const HOSPITAL_APPLICATION_PREFIX = "hospital-applications";
 
@@ -131,7 +143,7 @@ export async function uploadPrivateBlob(bytes: Buffer, contentType: string) {
 }
 
 export async function readPrivateBlob(reference: string) {
-  assertReference(reference);
+  assertMedicalRecordReference(reference);
   const container = await getPrivateContainer();
   const blob = container.getBlobClient(reference);
   const properties = await blob.getProperties();
@@ -148,7 +160,7 @@ export async function readPrivateBlob(reference: string) {
 }
 
 export async function deletePrivateBlob(reference: string) {
-  assertReference(reference);
+  assertMedicalRecordReference(reference);
   const container = await getPrivateContainer();
   await container.getBlobClient(reference).deleteIfExists({ deleteSnapshots: "include" });
 }
