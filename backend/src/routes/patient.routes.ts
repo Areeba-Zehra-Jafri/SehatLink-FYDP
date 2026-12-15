@@ -90,6 +90,15 @@ router.get("/records", requireVault, async (
       [req.user!.user_id, isMockMode()]
     );
 
+    if (result.rows.length) {
+      await pool.query(
+        `INSERT INTO sehatlink.audit_log (actor_user_id, action, entity_type, entity_id, outcome, description, is_mock)
+         SELECT $1, 'VIEW_MEDICAL_RECORD', 'MEDICAL_RECORD', x.record_id::text, 'Success', 'source=patient_vault', $2
+         FROM unnest($3::int[]) AS x(record_id)`,
+        [req.user!.user_id, isMockMode(), result.rows.map(row => row.record_id)],
+      );
+    }
+
     res.json({
       success: true,
       total: result.rowCount,
@@ -523,13 +532,19 @@ router.post("/consents", requireCsrf, requireVault, async (
 
     const patientId = patient.rows[0].patient_id;
 
-    // Check hospital existence
+    // A patient can only share records with an existing facility to which the
+    // patient has a verified hospital link. Consent and the link are checked
+    // independently again for every hospital record request.
     const facility = await client.query(
-      `SELECT facility_id
-       FROM sehatlink.healthcare_facility
-       WHERE facility_id = $1
-         AND is_mock = false`,
-      [data.recipient_facility_id]
+      `SELECT f.facility_id
+       FROM sehatlink.healthcare_facility f
+       JOIN sehatlink.hospital_patient_link hpl
+         ON hpl.facility_id = f.facility_id AND hpl.patient_id = $2
+       WHERE f.facility_id = $1 AND f.is_mock = $3
+         AND hpl.verification_status = 'Verified' AND hpl.is_mock = $3
+       LIMIT 1
+       FOR SHARE OF f, hpl`,
+      [data.recipient_facility_id, patientId, isMockMode()]
     );
 
     if (facility.rows.length !== 1) {
@@ -537,7 +552,7 @@ router.post("/consents", requireCsrf, requireVault, async (
 
       res.status(404).json({
         success: false,
-        message: "Hospital not found"
+        message: "A verified hospital-patient link is required before sharing records"
       });
       return;
     }

@@ -33,10 +33,94 @@ async function getPrivateContainer(): Promise<ContainerClient> {
   return privateContainerPromise;
 }
 
-function assertReference(reference: string) {
-  if (!/^patient-records\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(reference)) {
+const UUID_PART = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+function assertReference(reference: string, prefix = "patient-records") {
+  if (!new RegExp(`^${prefix}/${UUID_PART}$`).test(reference)) {
     throw new Error("Invalid private blob reference");
   }
+}
+
+export function isValidMedicalRecordBlobReference(reference: string) {
+  const patientVaultReference = new RegExp(`^patient-records/${UUID_PART}$`);
+  const legacyHospitalReference = new RegExp(`^medical-records/${UUID_PART}\\.(pdf|jpg|png)$`);
+  return patientVaultReference.test(reference) || legacyHospitalReference.test(reference);
+}
+
+function assertMedicalRecordReference(reference: string) {
+  if (!isValidMedicalRecordBlobReference(reference)) {
+    throw new Error("Invalid private blob reference");
+  }
+}
+
+/** Hospital registration documents live under their own prefix in the same private container. */
+export const HOSPITAL_APPLICATION_PREFIX = "hospital-applications";
+
+export async function uploadHospitalApplicationDocument(bytes: Buffer, contentType: string) {
+  if (!validateFile(bytes, contentType)) throw new Error("Invalid application document file");
+  const reference = `${HOSPITAL_APPLICATION_PREFIX}/${randomUUID()}`;
+  const container = await getPrivateContainer();
+  await container.getBlockBlobClient(reference).uploadData(bytes, {
+    conditions: { ifNoneMatch: "*" },
+    blobHTTPHeaders: { blobContentType: contentType, blobCacheControl: "no-store" },
+  });
+  return reference;
+}
+
+export async function readHospitalApplicationDocument(reference: string) {
+  assertReference(reference, HOSPITAL_APPLICATION_PREFIX);
+  const container = await getPrivateContainer();
+  const blob = container.getBlobClient(reference);
+  const properties = await blob.getProperties();
+  if (!properties.contentLength || properties.contentLength > maxBytes) throw new Error("Stored document exceeds the download limit");
+  const contentType = (properties.contentType || "").split(";")[0].trim().toLowerCase();
+  if (!allowedTypes.has(contentType)) throw new Error("Stored document content type is not allowed");
+  const bytes = await blob.downloadToBuffer(0, properties.contentLength);
+  if (bytes.length !== properties.contentLength || !validateFile(bytes, contentType)) throw new Error("Stored document failed integrity validation");
+  return { bytes, contentType };
+}
+
+export async function deleteHospitalApplicationDocument(reference: string) {
+  assertReference(reference, HOSPITAL_APPLICATION_PREFIX);
+  const container = await getPrivateContainer();
+  await container.getBlobClient(reference).deleteIfExists({ deleteSnapshots: "include" });
+}
+
+export const HOSPITAL_LOGO_PREFIX = "hospital-logos";
+const logoTypes = new Set(["image/jpeg", "image/png"]);
+const maxLogoBytes = 2 * 1024 * 1024;
+
+export function validateLogoFile(bytes: Buffer, contentType: string) {
+  return logoTypes.has(contentType) && bytes.length > 0 && bytes.length <= maxLogoBytes && validateFile(bytes, contentType);
+}
+
+export async function uploadHospitalLogo(bytes: Buffer, contentType: string) {
+  if (!validateLogoFile(bytes, contentType)) throw new Error("Invalid hospital logo image");
+  const reference = `${HOSPITAL_LOGO_PREFIX}/${randomUUID()}`;
+  const container = await getPrivateContainer();
+  await container.getBlockBlobClient(reference).uploadData(bytes, {
+    conditions: { ifNoneMatch: "*" },
+    blobHTTPHeaders: { blobContentType: contentType, blobCacheControl: "no-store" },
+  });
+  return reference;
+}
+
+export async function readHospitalLogo(reference: string) {
+  assertReference(reference, HOSPITAL_LOGO_PREFIX);
+  const container = await getPrivateContainer();
+  const blob = container.getBlobClient(reference);
+  const properties = await blob.getProperties();
+  if (!properties.contentLength || properties.contentLength > maxLogoBytes) throw new Error("Stored logo exceeds size limit");
+  const contentType = (properties.contentType || "").split(";")[0].trim().toLowerCase();
+  if (!logoTypes.has(contentType)) throw new Error("Stored logo content type is not allowed");
+  const bytes = await blob.downloadToBuffer(0, properties.contentLength);
+  if (bytes.length !== properties.contentLength || !validateLogoFile(bytes, contentType)) throw new Error("Stored logo failed integrity validation");
+  return { bytes, contentType };
+}
+
+export async function deleteHospitalLogo(reference: string) {
+  assertReference(reference, HOSPITAL_LOGO_PREFIX);
+  const container = await getPrivateContainer();
+  await container.getBlobClient(reference).deleteIfExists({ deleteSnapshots: "include" });
 }
 
 export function validateFile(file: Buffer, contentType: string) {
@@ -59,7 +143,7 @@ export async function uploadPrivateBlob(bytes: Buffer, contentType: string) {
 }
 
 export async function readPrivateBlob(reference: string) {
-  assertReference(reference);
+  assertMedicalRecordReference(reference);
   const container = await getPrivateContainer();
   const blob = container.getBlobClient(reference);
   const properties = await blob.getProperties();
@@ -76,7 +160,7 @@ export async function readPrivateBlob(reference: string) {
 }
 
 export async function deletePrivateBlob(reference: string) {
-  assertReference(reference);
+  assertMedicalRecordReference(reference);
   const container = await getPrivateContainer();
   await container.getBlobClient(reference).deleteIfExists({ deleteSnapshots: "include" });
 }
