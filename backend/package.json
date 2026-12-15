@@ -4,10 +4,12 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "tsx --test tests/identity-crypto.test.ts tests/blob-storage.test.ts tests/email-delivery.test.ts",
+    "test": "tsx --test tests/identity-crypto.test.ts tests/blob-storage.test.ts tests/email-delivery.test.ts tests/hospital-application.test.ts tests/hospital-registration-workflow.test.ts tests/hospital-phase2.test.ts tests/medical-record-access.test.ts tests/referral-workflow.test.ts",
     "check:blob-storage": "npm run build && node scripts/check-blob-storage.mjs",
     "smoke:api": "node scripts/smoke-api.mjs",
     "dev": "tsx watch src/server.ts",
+    "provision:hospital-admin": "tsx scripts/provision-hospital-admin.ts",
+    "provision:system-admin": "tsx scripts/provision-system-admin.ts",
     "build": "tsc",
     "start": "node dist/server.js"
   },

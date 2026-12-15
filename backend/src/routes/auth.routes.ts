@@ -254,7 +254,9 @@ router.post("/login", rateLimit(8, 15 * 60 * 1000), async (req, res) => {
     const user = result.rows[0];
     const validPassword = user ? await bcrypt.compare(parsed.data.password, user.password_hash) : await bcrypt.compare(parsed.data.password, "$2a$12$invalid.invalid.invalid.invalid.invalid.invalid.invalid.invalid").catch(() => false);
     if (!user || !validPassword) return res.status(401).json({ success: false, message: "Invalid email or password" });
-    if (!user.email_verified_at) return res.status(403).json({ success: false, message: "Verify your email before signing in.", code: "EMAIL_NOT_VERIFIED" });
+    // Email-code verification is a patient self-registration step. Hospital and
+    // platform accounts are provisioned through verified invitations or administrators.
+    if (String(user.role_name).toLowerCase() === "patient" && !user.email_verified_at) return res.status(403).json({ success: false, message: "Verify your email before signing in.", code: "EMAIL_NOT_VERIFIED" });
     res.json(await issueSession(user, req, res));
   } catch (error: any) {
     if (error?.code === "42P01") return migrationUnavailable(res);

@@ -72,6 +72,18 @@ export async function sendOtpEmail({ to, code, purpose, recipientName }: OtpEmai
   });
 }
 
+export type TransactionalEmail = { to: string; subject: string; text: string; html: string };
+
+/** Sends a non-OTP notification using the same SMTP configuration. Never attaches documents. */
+export async function sendTransactionalEmail({ to, subject, text, html }: TransactionalEmail): Promise<void> {
+  if (emailOtpDeliveryMode() !== "smtp") throw new Error("SMTP email delivery is not configured");
+  const settings = smtpSettings();
+  await getTransport().sendMail({
+    from: { name: process.env.SMTP_FROM_NAME?.trim() || "SehatLink", address: settings.from },
+    to, subject, text, html,
+  });
+}
+
 export function safeMailErrorCode(error: unknown): string {
   if (!error || typeof error !== "object") return "unknown";
   const code = "code" in error && typeof error.code === "string" ? error.code : "mail_error";
